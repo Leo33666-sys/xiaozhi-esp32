@@ -246,6 +246,7 @@ private:
         lv_image_set_src(card_img_, &card_img_dsc_);
     }
 
+public:
     std::string ShowCardByVoice(const std::string& name) {
         {
             DisplayLockGuard lock(this);
@@ -256,6 +257,7 @@ private:
         ShowCardByName(name);
         return "화면에 카드를 표시했습니다.";
     }
+private:
 
     void ApplyBubbleStyle() {
         if (bottom_bar_ != nullptr) {
