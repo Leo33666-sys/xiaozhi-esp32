@@ -8,18 +8,31 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Install xiaozhi lv_font_conv
-        run: npm install -g "github:78/lv_font_conv#c420999f"
-
-      - name: Generate KS X 1001 Hangul (2350 chars)
         run: |
+          git clone https://github.com/78/lv_font_conv.git /tmp/lv_font_conv
+          cd /tmp/lv_font_conv
+          git checkout c420999f
+          npm install
+
+      - name: Find Font and Generate Hangul List
+        run: |
+          FONT_FILE=$(find . -maxdepth 2 -iname "*Moneygraphy*.ttf" -o -maxdepth 1 -iname "*.ttf" | head -n 1)
+          if [ -z "$FONT_FILE" ]; then
+            echo "ERROR: 저장소에 .ttf 폰트 파일이 없습니다."
+            ls -la
+            exit 1
+          fi
+          echo "FOUND_FONT=$FONT_FILE"
+          echo "FONT_FILE=$FONT_FILE" >> "$GITHUB_ENV"
+
           python3 -c "
           chars = []
           for hi in range(0xB0, 0xC9):
@@ -34,10 +47,10 @@ jobs:
           print('Hangul chars:', len(chars))
           "
 
-      - name: Convert Moneygraphy-Rounded to CBIN
+      - name: Convert Font to CBIN
         run: |
-          lv_font_conv \
-            --font "Moneygraphy-Rounded.ttf" \
+          node /tmp/lv_font_conv/lv_font_conv.js \
+            --font "$FONT_FILE" \
             --size 30 \
             --bpp 4 \
             --format cbin \
@@ -48,7 +61,7 @@ jobs:
           ls -lh font_noto_sans_common_30_4.bin
 
       - name: Upload Font Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: moneygraphy-font-bin
           path: font_noto_sans_common_30_4.bin
