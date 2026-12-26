@@ -21,11 +21,18 @@
 
 #include <esp_lcd_touch_cst9217.h>
 #include <esp_lvgl_port.h>
+#include <esp_http_client.h>
+#include <cJSON.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <lvgl.h>
+#include <atomic>
 #include <functional>
 #include <cstdio>
+#include <string>
 
 #define TAG "WaveshareEsp32s3TouchAMOLED1inch75"
+#define INFO_SERVER_URL "http://192.168.219.116:8004/api/info"
 
 class Pmic : public Axp2101 {
 public:
@@ -33,26 +40,17 @@ public:
         WriteReg(0x22, 0b110); // PWRON > OFFLEVEL as POWEROFF Source enable
         WriteReg(0x27, 0x10);  // hold 4s to power off
 
-        // Disable All DCs but DC1
         WriteReg(0x80, 0x01);
-        // Disable All LDOs
         WriteReg(0x90, 0x00);
         WriteReg(0x91, 0x00);
-
-        // Set DC1 to 3.3V
         WriteReg(0x82, (3300 - 1500) / 100);
-
-        // Set ALDO1 to 3.3V
         WriteReg(0x92, (3300 - 500) / 100);
-
-        // Enable ALDO1(MIC)
         WriteReg(0x90, 0x01);
 
-        WriteReg(0x64, 0x02); // CV charger voltage setting to 4.1V
-
-        WriteReg(0x61, 0x02); // set Main battery precharge current to 50mA
-        WriteReg(0x62, 0x08); // set Main battery charger current to 400mA ( 0x08-200mA, 0x09-300mA, 0x0A-400mA )
-        WriteReg(0x63, 0x01); // set Main battery term charge current to 25mA
+        WriteReg(0x64, 0x02);
+        WriteReg(0x61, 0x02);
+        WriteReg(0x62, 0x08);
+        WriteReg(0x63, 0x01);
     }
 };
 
@@ -61,7 +59,6 @@ public:
 #define LCD_OPCODE_WRITE_COLOR (0x32ULL)
 
 static const co5300_lcd_init_cmd_t vendor_specific_init[] = {
-    // set display to qspi mode
     {0xFE, (uint8_t[]){0x20}, 1, 0},
     {0x19, (uint8_t[]){0x10}, 1, 0},
     {0x1C, (uint8_t[]){0xA0}, 1, 0},
@@ -93,7 +90,21 @@ private:
     lv_obj_t* page_title_ = nullptr;
     lv_obj_t* page_body_ = nullptr;
     lv_obj_t* page_dots_ = nullptr;
-    int current_page_ = 0;  // 0: 메인(로봇), 1: 날씨, 2: 스케줄, 3: 알람
+    lv_obj_t* refresh_btn_ = nullptr;
+    lv_obj_t* home_btn_ = nullptr;
+
+    lv_obj_t* timer_box_ = nullptr;
+    lv_obj_t* timer_label_ = nullptr;
+    lv_obj_t* timer_start_lbl_ = nullptr;
+    lv_timer_t* countdown_timer_ = nullptr;
+    int timer_remain_sec_ = 0;
+    bool timer_running_ = false;
+    bool timer_done_ = false;
+
+    int current_page_ = 0;  // 0: 메인(로봇), 1: 날씨, 2: 일정, 3: 타이머
+    std::string weather_text_ = "날씨 불러오는 중...";
+    std::string schedule_text_ = "일정 불러오는 중...";
+    std::atomic<bool> fetching_{false};
 
     void ApplyBubbleStyle() {
         if (bottom_bar_ != nullptr) {
@@ -117,6 +128,98 @@ private:
             lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_CENTER, 0);
             lv_obj_set_style_text_color(chat_message_label_, lv_color_hex(0xFFFFFF), 0);
             lv_obj_align(chat_message_label_, LV_ALIGN_CENTER, 0, 0);
+        }
+    }
+
+    static bool FetchInfoSync(std::string& out_weather, std::string& out_schedule) {
+        std::string resp;
+        esp_http_client_config_t cfg = {};
+        cfg.url = INFO_SERVER_URL;
+        cfg.timeout_ms = 3500;
+
+        esp_http_client_handle_t client = esp_http_client_init(&cfg);
+        if (client != nullptr) {
+            if (esp_http_client_open(client, 0) == ESP_OK) {
+                esp_http_client_fetch_headers(client);
+                char buf[256];
+                int n = 0;
+                while ((n = esp_http_client_read(client, buf, sizeof(buf) - 1)) > 0 && resp.size() < 4096) {
+                    buf[n] = '\0';
+                    resp.append(buf, n);
+                }
+                esp_http_client_close(client);
+            }
+            esp_http_client_cleanup(client);
+        }
+
+        if (resp.empty()) return false;
+
+        cJSON* root = cJSON_Parse(resp.c_str());
+        if (root == nullptr) return false;
+
+        bool ok = false;
+        cJSON* w = cJSON_GetObjectItem(root, "weather");
+        cJSON* s = cJSON_GetObjectItem(root, "schedule");
+        if (cJSON_IsString(w) && w->valuestring) {
+            out_weather = w->valuestring;
+            ok = true;
+        }
+        if (cJSON_IsString(s) && s->valuestring) {
+            out_schedule = s->valuestring;
+            ok = true;
+        }
+        cJSON_Delete(root);
+        return ok;
+    }
+
+    static void FetchInfoTask(void* arg) {
+        auto* self = static_cast<CustomLcdDisplay*>(arg);
+        std::string new_weather;
+        std::string new_schedule;
+        FetchInfoSync(new_weather, new_schedule);
+        self->fetching_.store(false);
+
+        Application::GetInstance().Schedule([self, new_weather, new_schedule]() {
+            DisplayLockGuard lock(self);
+            if (!new_weather.empty()) self->weather_text_ = new_weather;
+            else if (self->weather_text_ == "날씨 불러오는 중...") self->weather_text_ = "PC 정보 서버에\n연결할 수 없습니다\n(포트 8004 확인)";
+
+            if (!new_schedule.empty()) self->schedule_text_ = new_schedule;
+            else if (self->schedule_text_ == "일정 불러오는 중...") self->schedule_text_ = "PC 정보 서버에\n연결할 수 없습니다\n(포트 8004 확인)";
+
+            if (self->current_page_ == 1 && self->page_body_ != nullptr) {
+                lv_label_set_text(self->page_body_, self->weather_text_.c_str());
+            } else if (self->current_page_ == 2 && self->page_body_ != nullptr) {
+                lv_label_set_text(self->page_body_, self->schedule_text_.c_str());
+            }
+        });
+
+        vTaskDelete(nullptr);
+    }
+
+    void RequestInfoRefresh() {
+        bool expected = false;
+        if (fetching_.compare_exchange_strong(expected, true)) {
+            xTaskCreate(FetchInfoTask, "info_fetch", 4096, this, 2, nullptr);
+        }
+    }
+
+    void UpdateTimerDisplay() {
+        if (timer_label_ == nullptr) return;
+        if (timer_done_) {
+            lv_label_set_text(timer_label_, "타이머 종료!");
+            lv_obj_set_style_text_color(timer_label_, lv_color_hex(0xFF453A), 0);
+        } else {
+            int mins = timer_remain_sec_ / 60;
+            int secs = timer_remain_sec_ % 60;
+            lv_label_set_text_fmt(timer_label_, "%02d : %02d", mins, secs);
+            lv_obj_set_style_text_color(
+                timer_label_,
+                timer_running_ ? lv_color_hex(0x60D2FF) : lv_color_hex(0xFFFFFF),
+                0);
+        }
+        if (timer_start_lbl_ != nullptr) {
+            lv_label_set_text(timer_start_lbl_, timer_running_ ? "일시정지" : "시작");
         }
     }
 
@@ -145,7 +248,7 @@ private:
         }
     }
 
-    void SwitchPage(int page) {
+    void SwitchPage(int page, bool trigger_fetch = true) {
         current_page_ = (page + 4) % 4;
         if (page_panel_ == nullptr) return;
 
@@ -156,16 +259,30 @@ private:
 
         if (current_page_ == 1) {
             lv_label_set_text(page_title_, "날씨");
-            lv_label_set_text(page_body_, "실시간 날씨 연동 준비중\n\n다음 단계에서 현재 기온과\n날씨 정보를 표시합니다");
+            lv_label_set_text(page_body_, weather_text_.c_str());
             lv_label_set_text(page_dots_, "○  ●  ○  ○");
+            lv_obj_remove_flag(page_body_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(timer_box_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(refresh_btn_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_align(home_btn_, LV_ALIGN_BOTTOM_MID, 66, -70);
+            if (trigger_fetch) RequestInfoRefresh();
         } else if (current_page_ == 2) {
             lv_label_set_text(page_title_, "오늘 일정");
-            lv_label_set_text(page_body_, "일정 연동 준비중\n\n다음 단계에서 PC 서버와\n스케줄을 동기화합니다");
+            lv_label_set_text(page_body_, schedule_text_.c_str());
             lv_label_set_text(page_dots_, "○  ○  ●  ○");
+            lv_obj_remove_flag(page_body_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(timer_box_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(refresh_btn_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_align(home_btn_, LV_ALIGN_BOTTOM_MID, 66, -70);
+            if (trigger_fetch) RequestInfoRefresh();
         } else if (current_page_ == 3) {
-            lv_label_set_text(page_title_, "알람 / 타이머");
-            lv_label_set_text(page_body_, "알람 기능 준비중\n\n다음 단계에서 RTC 알람과\n타이머를 연결합니다");
+            lv_label_set_text(page_title_, "타이머");
             lv_label_set_text(page_dots_, "○  ○  ○  ●");
+            lv_obj_add_flag(page_body_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(timer_box_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(refresh_btn_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_align(home_btn_, LV_ALIGN_BOTTOM_MID, 0, -68);
+            UpdateTimerDisplay();
         }
 
         lv_obj_remove_flag(page_panel_, LV_OBJ_FLAG_HIDDEN);
@@ -173,7 +290,6 @@ private:
     }
 
     void CreateOverlayPanels(lv_obj_t* screen) {
-        // 1. 좌우 스와이프 카드 오버레이 (날씨 / 일정 / 알람)
         page_panel_ = lv_obj_create(screen);
         lv_obj_set_size(page_panel_, LV_HOR_RES, LV_VER_RES);
         lv_obj_set_style_radius(page_panel_, 0, 0);
@@ -185,35 +301,123 @@ private:
 
         page_title_ = lv_label_create(page_panel_);
         lv_obj_set_style_text_color(page_title_, lv_color_hex(0x60D2FF), 0);
-        lv_obj_align(page_title_, LV_ALIGN_TOP_MID, 0, 48);
+        lv_obj_align(page_title_, LV_ALIGN_TOP_MID, 0, 44);
 
         page_body_ = lv_label_create(page_panel_);
-        lv_obj_set_width(page_body_, 320);
+        lv_obj_set_width(page_body_, 330);
         lv_label_set_long_mode(page_body_, LV_LABEL_LONG_WRAP);
         lv_obj_set_style_text_align(page_body_, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_color(page_body_, lv_color_hex(0xFFFFFF), 0);
-        lv_obj_align(page_body_, LV_ALIGN_CENTER, 0, -10);
+        lv_obj_align(page_body_, LV_ALIGN_CENTER, 0, -14);
 
-        lv_obj_t* home_btn = lv_button_create(page_panel_);
-        lv_obj_set_size(home_btn, 110, 44);
-        lv_obj_set_style_radius(home_btn, 22, 0);
-        lv_obj_set_style_bg_color(home_btn, lv_color_hex(0x2C2C2E), 0);
-        lv_obj_align(home_btn, LV_ALIGN_BOTTOM_MID, 0, -72);
-        lv_obj_t* home_lbl = lv_label_create(home_btn);
+        timer_box_ = lv_obj_create(page_panel_);
+        lv_obj_set_size(timer_box_, 340, 230);
+        lv_obj_set_style_bg_opa(timer_box_, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(timer_box_, 0, 0);
+        lv_obj_set_style_pad_all(timer_box_, 0, 0);
+        lv_obj_set_scrollbar_mode(timer_box_, LV_SCROLLBAR_MODE_OFF);
+        lv_obj_align(timer_box_, LV_ALIGN_CENTER, 0, 2);
+
+        timer_label_ = lv_label_create(timer_box_);
+        lv_label_set_text(timer_label_, "00 : 00");
+        lv_obj_set_style_text_color(timer_label_, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_align(timer_label_, LV_ALIGN_TOP_MID, 0, 12);
+
+        auto make_timer_btn = [this](const char* text, int x_off, int y_off, uint32_t color, lv_event_cb_t cb) -> lv_obj_t* {
+            lv_obj_t* btn = lv_button_create(timer_box_);
+            lv_obj_set_size(btn, 126, 46);
+            lv_obj_set_style_radius(btn, 23, 0);
+            lv_obj_set_style_bg_color(btn, lv_color_hex(color), 0);
+            lv_obj_align(btn, LV_ALIGN_TOP_MID, x_off, y_off);
+            lv_obj_t* lbl = lv_label_create(btn);
+            lv_label_set_text(lbl, text);
+            lv_obj_center(lbl);
+            lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, this);
+            return lbl;
+        };
+
+        make_timer_btn("+1분", -70, 76, 0x2C2C2E, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            self->timer_done_ = false;
+            self->timer_remain_sec_ += 60;
+            self->UpdateTimerDisplay();
+        });
+        make_timer_btn("+5분", 70, 76, 0x2C2C2E, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            self->timer_done_ = false;
+            self->timer_remain_sec_ += 300;
+            self->UpdateTimerDisplay();
+        });
+        timer_start_lbl_ = make_timer_btn("시작", -70, 134, 0x2C5AA0, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            if (self->timer_remain_sec_ > 0) {
+                self->timer_done_ = false;
+                self->timer_running_ = !self->timer_running_;
+                self->UpdateTimerDisplay();
+            }
+        });
+        make_timer_btn("초기화", 70, 134, 0x3A3A3C, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            self->timer_running_ = false;
+            self->timer_done_ = false;
+            self->timer_remain_sec_ = 0;
+            self->UpdateTimerDisplay();
+        });
+
+        lv_obj_add_flag(timer_box_, LV_OBJ_FLAG_HIDDEN);
+
+        refresh_btn_ = lv_button_create(page_panel_);
+        lv_obj_set_size(refresh_btn_, 120, 44);
+        lv_obj_set_style_radius(refresh_btn_, 22, 0);
+        lv_obj_set_style_bg_color(refresh_btn_, lv_color_hex(0x2C5AA0), 0);
+        lv_obj_align(refresh_btn_, LV_ALIGN_BOTTOM_MID, -66, -70);
+        lv_obj_t* ref_lbl = lv_label_create(refresh_btn_);
+        lv_label_set_text(ref_lbl, "새로고침");
+        lv_obj_center(ref_lbl);
+        lv_obj_add_event_cb(refresh_btn_, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            self->RequestInfoRefresh();
+        }, LV_EVENT_CLICKED, this);
+
+        home_btn_ = lv_button_create(page_panel_);
+        lv_obj_set_size(home_btn_, 110, 44);
+        lv_obj_set_style_radius(home_btn_, 22, 0);
+        lv_obj_set_style_bg_color(home_btn_, lv_color_hex(0x2C2C2E), 0);
+        lv_obj_align(home_btn_, LV_ALIGN_BOTTOM_MID, 66, -70);
+        lv_obj_t* home_lbl = lv_label_create(home_btn_);
         lv_label_set_text(home_lbl, "홈");
         lv_obj_center(home_lbl);
-        lv_obj_add_event_cb(home_btn, [](lv_event_t* e) {
+        lv_obj_add_event_cb(home_btn_, [](lv_event_t* e) {
             auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
             self->SwitchPage(0);
         }, LV_EVENT_CLICKED, this);
 
         page_dots_ = lv_label_create(page_panel_);
         lv_obj_set_style_text_color(page_dots_, lv_color_hex(0x8E8E93), 0);
-        lv_obj_align(page_dots_, LV_ALIGN_BOTTOM_MID, 0, -32);
+        lv_obj_align(page_dots_, LV_ALIGN_BOTTOM_MID, 0, -28);
 
         lv_obj_add_flag(page_panel_, LV_OBJ_FLAG_HIDDEN);
 
-        // 2. 상단 스와이프 퀵 설정 패널 (밝기 / 소리 / Wi-Fi)
+        countdown_timer_ = lv_timer_create([](lv_timer_t* t) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_timer_get_user_data(t));
+            if (self->timer_running_ && self->timer_remain_sec_ > 0) {
+                self->timer_remain_sec_--;
+                if (self->timer_remain_sec_ == 0) {
+                    self->timer_running_ = false;
+                    self->timer_done_ = true;
+                    self->SwitchPage(3, false);
+                    Application::GetInstance().Schedule([]() {
+                        if (auto* bl = Board::GetInstance().GetBacklight()) {
+                            bl->SetBrightness(100);
+                        }
+                    });
+                }
+                if (self->current_page_ == 3) {
+                    self->UpdateTimerDisplay();
+                }
+            }
+        }, 1000, this);
+
         quick_panel_ = lv_obj_create(screen);
         lv_obj_set_size(quick_panel_, LV_HOR_RES, LV_VER_RES);
         lv_obj_set_style_radius(quick_panel_, 0, 0);
@@ -353,13 +557,33 @@ public:
           on_wifi_reset_(std::move(on_wifi_reset)) {
     }
 
+    std::string ShowPageByVoice(int page) {
+        if (page == 1 || page == 2) {
+            std::string w, s;
+            bool ok = FetchInfoSync(w, s);
+            DisplayLockGuard lock(this);
+            if (ok) {
+                if (!w.empty()) weather_text_ = w;
+                if (!s.empty()) schedule_text_ = s;
+            } else {
+                if (weather_text_ == "날씨 불러오는 중...") weather_text_ = "PC 정보 서버에\n연결할 수 없습니다\n(포트 8004 확인)";
+                if (schedule_text_ == "일정 불러오는 중...") schedule_text_ = "PC 정보 서버에\n연결할 수 없습니다\n(포트 8004 확인)";
+            }
+            SwitchPage(page, false);
+            return (page == 1) ? weather_text_ : schedule_text_;
+        } else {
+            DisplayLockGuard lock(this);
+            SwitchPage(page, false);
+            return (page == 3) ? "타이머 화면을 열었습니다." : "기본 화면으로 돌아왔습니다.";
+        }
+    }
+
     virtual void SetupUI() override {
         SpiLcdDisplay::SetupUI();
 
         DisplayLockGuard lock(this);
         lv_obj_t* screen = lv_screen_active();
 
-        // 상단 상태바를 원형 베젤 안쪽으로 내리고 좌우 여백 확보
         if (top_bar_ != nullptr) {
             lv_obj_set_style_pad_left(top_bar_, LV_HOR_RES * 22 / 100, 0);
             lv_obj_set_style_pad_right(top_bar_, LV_HOR_RES * 22 / 100, 0);
@@ -371,15 +595,11 @@ public:
             lv_obj_align(status_bar_, LV_ALIGN_TOP_MID, 0, 18);
         }
 
-        // 로봇 얼굴을 상단 중앙으로 이동해 하단 말풍선 공간 확보
         if (emoji_box_ != nullptr) {
             lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, -42);
         }
 
-        // 한글 말풍선 스타일 적용
         ApplyBubbleStyle();
-
-        // 퀵 설정 & 좌우 스와이프 카드 패널 생성
         CreateOverlayPanels(screen);
         lv_obj_add_event_cb(screen, GestureEventCb, LV_EVENT_GESTURE, this);
 
@@ -438,7 +658,7 @@ private:
         power_save_timer_->OnExitSleepMode([this]() {
             GetDisplay()->SetPowerSaveMode(false);
             GetBacklight()->RestoreBrightness(); });
-        power_save_timer_->OnShutdownRequest([this](){ 
+        power_save_timer_->OnShutdownRequest([this](){
             pmic_->PowerOff(); });
         power_save_timer_->SetEnabled(true);
     }
@@ -586,6 +806,30 @@ private:
                 EnterWifiConfigMode();
                 return true;
             });
+
+        mcp_server.AddTool("self.ui.show_weather",
+            "Fetch current local weather, display the weather screen on the device, and return the weather text. Call this whenever the user asks about the weather or current temperature.",
+            PropertyList(), [this](const PropertyList& properties) {
+                return display_->ShowPageByVoice(1);
+            });
+
+        mcp_server.AddTool("self.ui.show_schedule",
+            "Fetch today's schedule, display the schedule screen on the device, and return the schedule text. Call this whenever the user asks about today's schedule or plans.",
+            PropertyList(), [this](const PropertyList& properties) {
+                return display_->ShowPageByVoice(2);
+            });
+
+        mcp_server.AddTool("self.ui.show_timer",
+            "Display the timer screen on the device.",
+            PropertyList(), [this](const PropertyList& properties) {
+                return display_->ShowPageByVoice(3);
+            });
+
+        mcp_server.AddTool("self.ui.show_home",
+            "Return the device screen to the main robot face home screen.",
+            PropertyList(), [this](const PropertyList& properties) {
+                return display_->ShowPageByVoice(0);
+            });
     }
 
 public:
@@ -605,17 +849,17 @@ public:
 
     virtual AudioCodec* GetAudioCodec() override {
         static BoxAudioCodec audio_codec(
-            i2c_bus_, 
-            AUDIO_INPUT_SAMPLE_RATE, 
+            i2c_bus_,
+            AUDIO_INPUT_SAMPLE_RATE,
             AUDIO_OUTPUT_SAMPLE_RATE,
-            AUDIO_I2S_GPIO_MCLK, 
-            AUDIO_I2S_GPIO_BCLK, 
-            AUDIO_I2S_GPIO_WS, 
-            AUDIO_I2S_GPIO_DOUT, 
+            AUDIO_I2S_GPIO_MCLK,
+            AUDIO_I2S_GPIO_BCLK,
+            AUDIO_I2S_GPIO_WS,
+            AUDIO_I2S_GPIO_DOUT,
             AUDIO_I2S_GPIO_DIN,
-            AUDIO_CODEC_PA_PIN, 
-            AUDIO_CODEC_ES8311_ADDR, 
-            AUDIO_CODEC_ES7210_ADDR, 
+            AUDIO_CODEC_PA_PIN,
+            AUDIO_CODEC_ES8311_ADDR,
+            AUDIO_CODEC_ES7210_ADDR,
             AUDIO_INPUT_REFERENCE);
         return &audio_codec;
     }
