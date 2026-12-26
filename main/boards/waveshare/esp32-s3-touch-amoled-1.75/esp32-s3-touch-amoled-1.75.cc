@@ -249,6 +249,9 @@ private:
     }
 
     void SwitchPage(int page, bool trigger_fetch = true) {
+        if (quick_panel_ != nullptr && !lv_obj_has_flag(quick_panel_, LV_OBJ_FLAG_HIDDEN)) {
+            CloseQuickSettings();
+        }
         current_page_ = (page + 4) % 4;
         if (page_panel_ == nullptr) return;
 
@@ -711,9 +714,7 @@ private:
             if (display_) {
                 display_->ShowPageByVoice(0);
             }
-            if (app.GetDeviceState() != kDeviceStateListening) {
-                app.ToggleChatState();
-            }
+            app.ToggleChatState();
         });
 
 #if CONFIG_USE_DEVICE_AEC
