@@ -18,10 +18,13 @@
 #include <driver/spi_master.h>
 #include "esp_io_expander_tca9554.h"
 #include "settings.h"
-
+#include <esp_heap_caps.h>
+#include <cstring>
+#define CARD_SERVER_BASE "http://192.168.219.100:8004"
 #include <esp_lcd_touch_cst9217.h>
 #include <esp_lvgl_port.h>
 #include <esp_http_client.h>
+
 #include <cJSON.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -105,6 +108,154 @@ private:
     std::string weather_text_ = "날씨 불러오는 중...";
     std::string schedule_text_ = "일정 불러오는 중...";
     std::atomic<bool> fetching_{false};
+
+    static constexpr int kCardW = 466;
+    static constexpr int kCardH = 466;
+    static constexpr size_t kCardBytes = kCardW * kCardH * 2;
+
+    lv_obj_t* card_panel_ = nullptr;
+    lv_obj_t* card_img_ = nullptr;
+    lv_image_dsc_t card_img_dsc_ = {};
+    uint8_t* card_buf_ = nullptr;
+    uint8_t* card_tmp_buf_ = nullptr;
+    std::string current_card_name_;
+    std::atomic<bool> card_fetching_{false};
+
+    struct CardReq {
+        CustomLcdDisplay* self;
+        std::string card_name;
+        std::string url;
+    };
+
+    static bool FetchCardBinary(const std::string& url, uint8_t* dst, size_t expected_size) {
+        if (dst == nullptr) return false;
+        esp_http_client_config_t cfg = {};
+        cfg.url = url.c_str();
+        cfg.timeout_ms = 6000;
+        cfg.buffer_size = 4096;
+
+        esp_http_client_handle_t client = esp_http_client_init(&cfg);
+        if (client == nullptr) return false;
+
+        size_t total = 0;
+        if (esp_http_client_open(client, 0) == ESP_OK) {
+            esp_http_client_fetch_headers(client);
+            if (esp_http_client_get_status_code(client) == 200) {
+                while (total < expected_size) {
+                    int n = esp_http_client_read(client, reinterpret_cast<char*>(dst + total), expected_size - total);
+                    if (n <= 0) break;
+                    total += static_cast<size_t>(n);
+                }
+            }
+            esp_http_client_close(client);
+        }
+        esp_http_client_cleanup(client);
+        return total == expected_size;
+    }
+
+    static void FetchCardTask(void* arg) {
+        auto* req = static_cast<CardReq*>(arg);
+        auto* self = req->self;
+        std::string card_name = req->card_name;
+        bool ok = FetchCardBinary(req->url, self->card_tmp_buf_, kCardBytes);
+        delete req;
+        self->card_fetching_.store(false);
+
+        if (ok) {
+            Application::GetInstance().Schedule([self, card_name]() {
+                DisplayLockGuard lock(self);
+                if (self->card_buf_ && self->card_tmp_buf_ && self->card_panel_ && self->card_img_) {
+                    memcpy(self->card_buf_, self->card_tmp_buf_, kCardBytes);
+                    self->current_card_name_ = card_name;
+                    lv_image_set_src(self->card_img_, &self->card_img_dsc_);
+                    lv_obj_invalidate(self->card_img_);
+                    lv_obj_remove_flag(self->card_panel_, LV_OBJ_FLAG_HIDDEN);
+                    lv_obj_move_foreground(self->card_panel_);
+                }
+            });
+        }
+        vTaskDelete(nullptr);
+    }
+
+    void RequestCardUrl(const std::string& card_name, const std::string& url) {
+        if (card_buf_ == nullptr || card_tmp_buf_ == nullptr) return;
+        bool expected = false;
+        if (card_fetching_.compare_exchange_strong(expected, true)) {
+            auto* req = new CardReq{this, card_name, url};
+            if (xTaskCreate(FetchCardTask, "card_fetch", 6144, req, 2, nullptr) != pdPASS) {
+                delete req;
+                card_fetching_.store(false);
+            }
+        }
+    }
+
+    void HideCard() {
+        if (card_panel_ != nullptr) {
+            lv_obj_add_flag(card_panel_, LV_OBJ_FLAG_HIDDEN);
+        }
+        current_card_name_.clear();
+    }
+
+    void ShowCardByName(const std::string& name) {
+        std::string url = std::string(CARD_SERVER_BASE) + "/api/card?name=" + name;
+        RequestCardUrl(name, url);
+    }
+
+    static void CardClickCb(lv_event_t* e) {
+        auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+        if (self == nullptr || self->current_card_name_.empty()) return;
+        lv_indev_t* indev = lv_indev_active();
+        if (indev == nullptr) return;
+        lv_point_t pt;
+        lv_indev_get_point(indev, &pt);
+        char url[192];
+        snprintf(url, sizeof(url), "%s/api/touch?name=%s&x=%d&y=%d",
+                 CARD_SERVER_BASE, self->current_card_name_.c_str(),
+                 static_cast<int>(pt.x), static_cast<int>(pt.y));
+        self->RequestCardUrl(self->current_card_name_, url);
+    }
+
+    void SetupCardOverlay(lv_obj_t* screen) {
+        card_buf_ = static_cast<uint8_t*>(heap_caps_malloc(kCardBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        card_tmp_buf_ = static_cast<uint8_t*>(heap_caps_malloc(kCardBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (card_buf_ == nullptr || card_tmp_buf_ == nullptr) return;
+        memset(card_buf_, 0, kCardBytes);
+
+        card_img_dsc_.header.magic = LV_IMAGE_HEADER_MAGIC;
+        card_img_dsc_.header.cf = LV_COLOR_FORMAT_RGB565;
+        card_img_dsc_.header.flags = 0;
+        card_img_dsc_.header.w = kCardW;
+        card_img_dsc_.header.h = kCardH;
+        card_img_dsc_.header.stride = kCardW * 2;
+        card_img_dsc_.data_size = kCardBytes;
+        card_img_dsc_.data = card_buf_;
+
+        card_panel_ = lv_obj_create(screen);
+        lv_obj_remove_style_all(card_panel_);
+        lv_obj_set_size(card_panel_, kCardW, kCardH);
+        lv_obj_align(card_panel_, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_add_flag(card_panel_, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(card_panel_, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        lv_obj_add_flag(card_panel_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_event_cb(card_panel_, CardClickCb, LV_EVENT_SHORT_CLICKED, this);
+
+        card_img_ = lv_image_create(card_panel_);
+        lv_obj_set_size(card_img_, kCardW, kCardH);
+        lv_obj_align(card_img_, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_remove_flag(card_img_, LV_OBJ_FLAG_CLICKABLE);
+        lv_image_set_src(card_img_, &card_img_dsc_);
+    }
+
+    std::string ShowCardByVoice(const std::string& name) {
+        {
+            DisplayLockGuard lock(this);
+            if (quick_panel_ != nullptr && !lv_obj_has_flag(quick_panel_, LV_OBJ_FLAG_HIDDEN)) {
+                CloseQuickSettings();
+            }
+        }
+        ShowCardByName(name);
+        return "화면에 카드를 표시했습니다.";
+    }
 
     void ApplyBubbleStyle() {
         if (bottom_bar_ != nullptr) {
@@ -257,6 +408,7 @@ private:
 
         if (current_page_ == 0) {
             lv_obj_add_flag(page_panel_, LV_OBJ_FLAG_HIDDEN);
+            HideCard();
             return;
         }
 
@@ -269,6 +421,7 @@ private:
             lv_obj_remove_flag(refresh_btn_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_align(home_btn_, LV_ALIGN_BOTTOM_MID, 66, -70);
             if (trigger_fetch) RequestInfoRefresh();
+            ShowCardByName("weather");
         } else if (current_page_ == 2) {
             lv_label_set_text(page_title_, "오늘 일정");
             lv_label_set_text(page_body_, schedule_text_.c_str());
@@ -278,6 +431,7 @@ private:
             lv_obj_remove_flag(refresh_btn_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_align(home_btn_, LV_ALIGN_BOTTOM_MID, 66, -70);
             if (trigger_fetch) RequestInfoRefresh();
+            ShowCardByName("schedule");
         } else if (current_page_ == 3) {
             lv_label_set_text(page_title_, "타이머");
             lv_label_set_text(page_dots_, "○  ○  ○  ●");
@@ -286,6 +440,7 @@ private:
             lv_obj_add_flag(refresh_btn_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_align(home_btn_, LV_ALIGN_BOTTOM_MID, 0, -68);
             UpdateTimerDisplay();
+            ShowCardByName("timer");
         }
 
         lv_obj_remove_flag(page_panel_, LV_OBJ_FLAG_HIDDEN);
@@ -586,6 +741,7 @@ public:
 
         DisplayLockGuard lock(this);
         lv_obj_t* screen = lv_screen_active();
+        SetupCardOverlay(screen);
 
         if (top_bar_ != nullptr) {
             lv_obj_set_style_pad_left(top_bar_, LV_HOR_RES * 22 / 100, 0);
@@ -835,6 +991,12 @@ private:
             "Return the device screen to the main robot face home screen.",
             PropertyList(), [this](const PropertyList& properties) {
                 return display_->ShowPageByVoice(0);
+            });
+        mcp_server.AddTool("self.ui.show_card",
+            "Display a custom HTML widget card rendered by the PC server (e.g. weather, schedule, timer, gmail, coupang).",
+            PropertyList({Property("name", kPropertyTypeString)}),
+            [this](const PropertyList& properties) {
+                return display_->ShowCardByVoice(properties["name"].value<std::string>());
             });
     }
 
