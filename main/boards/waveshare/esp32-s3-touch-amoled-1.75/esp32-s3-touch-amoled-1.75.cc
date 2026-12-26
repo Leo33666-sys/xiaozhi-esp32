@@ -708,7 +708,12 @@ private:
                 EnterWifiConfigMode();
                 return;
             }
-            app.ToggleChatState();
+            if (display_) {
+                display_->ShowPageByVoice(0);
+            }
+            if (app.GetDeviceState() != kDeviceStateListening) {
+                app.ToggleChatState();
+            }
         });
 
 #if CONFIG_USE_DEVICE_AEC
