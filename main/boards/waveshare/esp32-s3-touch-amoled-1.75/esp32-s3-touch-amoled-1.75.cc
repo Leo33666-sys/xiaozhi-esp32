@@ -32,7 +32,7 @@
 #include <string>
 
 #define TAG "WaveshareEsp32s3TouchAMOLED1inch75"
-#define INFO_SERVER_URL "http://192.168.219.116:8004/api/info"
+#define INFO_SERVER_URL "http://192.168.219.100:8004/api/info"
 
 class Pmic : public Axp2101 {
 public:
