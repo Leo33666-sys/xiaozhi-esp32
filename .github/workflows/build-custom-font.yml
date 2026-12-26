@@ -1,0 +1,54 @@
+name: Build Custom Font
+
+on:
+  workflow_dispatch:
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install xiaozhi lv_font_conv
+        run: npm install -g "github:78/lv_font_conv#c420999f"
+
+      - name: Generate KS X 1001 Hangul (2350 chars)
+        run: |
+          python3 -c "
+          chars = []
+          for hi in range(0xB0, 0xC9):
+              for lo in range(0xA1, 0xFF):
+                  try:
+                      ch = bytes([hi, lo]).decode('euc-kr')
+                      if '\uac00' <= ch <= '\ud7a3':
+                          chars.append(ch)
+                  except Exception:
+                      pass
+          open('hangul_2350.txt', 'w', encoding='utf-8').write(''.join(chars))
+          print('Hangul chars:', len(chars))
+          "
+
+      - name: Convert Moneygraphy-Rounded to CBIN
+        run: |
+          lv_font_conv \
+            --font "Moneygraphy-Rounded.ttf" \
+            --size 30 \
+            --bpp 4 \
+            --format cbin \
+            --no-compress \
+            -r 0x20-0x7E,0x00B0,0x25CB,0x25CF,0x3131-0x3163 \
+            --symbols "$(cat hangul_2350.txt)" \
+            -o font_noto_sans_common_30_4.bin
+          ls -lh font_noto_sans_common_30_4.bin
+
+      - name: Upload Font Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: moneygraphy-font-bin
+          path: font_noto_sans_common_30_4.bin
