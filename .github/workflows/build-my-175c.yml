@@ -1,0 +1,28 @@
+name: Build My 1.75C
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Build 1.75C Firmware
+        shell: bash
+        run: |
+          source "$IDF_PATH/export.sh"
+          python scripts/build.py waveshare/esp32-s3-touch-amoled-1.75 --name esp32-s3-touch-amoled-1.75c
+
+      - name: Upload Firmware
+        uses: actions/upload-artifact@v7
+        with:
+          name: firmware-175c
+          path: |
+            build/xiaozhi.bin
+            build/merged-binary.bin
+          if-no-files-found: warn
