@@ -26,6 +26,9 @@
 #include <esp_lvgl_port.h>
 #include <esp_http_client.h>
 #include <esp_timer.h>
+#include <esp_wifi.h>
+#include <wifi_manager.h>
+#include <ssid_manager.h>
 
 #include <cJSON.h>
 #include <freertos/FreeRTOS.h>
@@ -42,6 +45,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #define TAG "WaveshareEsp32s3TouchAMOLED1inch75"
 #define CARD_SERVER_BASE "http://192.168.219.100:8004"
@@ -108,6 +112,7 @@ public:
         kAppCrosshair = 6,
         kAppFidget = 7,
         kAppSettings = 8,
+        kAppWifi = 9,
     };
 
     enum FidgetToy {
@@ -185,6 +190,7 @@ private:
     lv_obj_t* app_crosshair_view_ = nullptr;
     lv_obj_t* app_fidget_view_ = nullptr;
     lv_obj_t* app_settings_view_ = nullptr;
+    lv_obj_t* app_wifi_view_ = nullptr;
 
     // Weather UI
     lv_obj_t* weather_city_lbl_ = nullptr;
@@ -299,6 +305,46 @@ private:
     lv_obj_t* set_vol_lbl_ = nullptr;
     lv_obj_t* set_sleep_sw_ = nullptr;
     bool sleep_enabled_ = true;
+
+    // ===== On-Board Wi-Fi Scanner, Touch Keypad & OTA URL Manager =====
+    struct WifiScanItem {
+        std::string ssid;
+        int rssi = -100;
+        bool secured = true;
+    };
+    struct WifiConnectReq {
+        CustomLcdDisplay* self;
+        std::string ssid;
+        std::string password;
+    };
+    static constexpr int kWifiPageSize = 4;
+    static constexpr int kKbKeyCount = 38;
+    int wifi_subview_ = 0;  // 0: AP List, 1: Touch Keypad, 2: OTA Editor
+    int wifi_list_page_ = 0;
+    std::vector<WifiScanItem> wifi_scan_results_;
+    std::atomic<bool> wifi_scanning_{false};
+    std::atomic<bool> wifi_connecting_{false};
+
+    lv_obj_t* wifi_list_box_ = nullptr;
+    lv_obj_t* wifi_status_lbl_ = nullptr;
+    lv_obj_t* wifi_row_btns_[kWifiPageSize] = {nullptr};
+    lv_obj_t* wifi_row_lbls_[kWifiPageSize] = {nullptr};
+    lv_obj_t* wifi_page_lbl_ = nullptr;
+
+    lv_obj_t* wifi_kb_box_ = nullptr;
+    lv_obj_t* kb_title_lbl_ = nullptr;
+    lv_obj_t* kb_preview_lbl_ = nullptr;
+    lv_obj_t* kb_mode_lbl_ = nullptr;
+    lv_obj_t* kb_submit_lbl_ = nullptr;
+    lv_obj_t* kb_key_lbls_[kKbKeyCount] = {nullptr};
+    int kb_mode_ = 0;  // 0: abc, 1: ABC, 2: !@#
+    bool kb_for_ota_ = false;
+    std::string kb_target_ssid_;
+    std::string kb_text_;
+
+    lv_obj_t* wifi_ota_box_ = nullptr;
+    lv_obj_t* ota_cur_lbl_ = nullptr;
+    std::string ota_draft_url_;
 
     // Timers
     lv_timer_t* sec_timer_ = nullptr;
@@ -642,8 +688,8 @@ private:
         }
     }
 
-    // ===== Trigger Wi-Fi AP Hotspot Mode (Fixes hidden overlay bug!) =====
-    void TriggerWifiConfig() {
+    // ===== Trigger Wi-Fi AP Hotspot Mode (Phone Fallback) =====
+    void TriggerWifiHotspot() {
         CloseFlashlight();
         CloseQuickSettings();
         GoToTopPage(kPageHome);
@@ -651,9 +697,341 @@ private:
         if (on_wifi_reset_) {
             auto cb = on_wifi_reset_;
             Application::GetInstance().Schedule([this, cb]() {
-                ShowNotification("Wi-Fi 설정 모드 여는 중...", 3000);
+                ShowNotification("폰 연동 핫스팟 여는 중...", 3000);
                 cb();
             });
+        }
+    }
+
+    // ===== On-Board Wi-Fi Scan / Connect / OTA Helpers =====
+    static const char* KbMapForMode(int mode) {
+        static const char* kMaps[3] = {
+            "qwertyuiopasdfghjklzxcvbnm-_1234567890",
+            "QWERTYUIOPASDFGHJKLZXCVBNM./1234567890",
+            "!@#$%^&*():/.-_+=?~[]{}<>,;'1234567890",
+        };
+        return kMaps[(mode % 3 + 3) % 3];
+    }
+
+    void ShowWifiSubView(int sub) {
+        wifi_subview_ = sub;
+        if (wifi_list_box_) {
+            if (sub == 0) lv_obj_remove_flag(wifi_list_box_, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(wifi_list_box_, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (wifi_kb_box_) {
+            if (sub == 1) lv_obj_remove_flag(wifi_kb_box_, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(wifi_kb_box_, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (wifi_ota_box_) {
+            if (sub == 2) lv_obj_remove_flag(wifi_ota_box_, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(wifi_ota_box_, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (sub == 0) UpdateWifiListUI();
+        else if (sub == 1) UpdateKeypadUI();
+        else if (sub == 2) UpdateOtaUI();
+    }
+
+    void UpdateWifiListUI() {
+        auto& wifi = WifiManager::GetInstance();
+        if (wifi_status_lbl_) {
+            if (wifi_scanning_.load()) {
+                lv_label_set_text(wifi_status_lbl_, "주변 Wi-Fi 검색 중...");
+                lv_obj_set_style_text_color(wifi_status_lbl_, lv_color_hex(0xFBBF24), 0);
+            } else if (wifi_connecting_.load()) {
+                lv_label_set_text_fmt(wifi_status_lbl_, "연결 중: %s", kb_target_ssid_.c_str());
+                lv_obj_set_style_text_color(wifi_status_lbl_, lv_color_hex(0x38BDF8), 0);
+            } else if (wifi.IsConnected()) {
+                std::string cur = wifi.GetSsid();
+                if (cur.size() > 18) cur = cur.substr(0, 17) + "~";
+                lv_label_set_text_fmt(wifi_status_lbl_, "연결됨: %s", cur.c_str());
+                lv_obj_set_style_text_color(wifi_status_lbl_, lv_color_hex(0x4ADE80), 0);
+            } else {
+                lv_label_set_text(wifi_status_lbl_, "미연결 (네트워크 선택)");
+                lv_obj_set_style_text_color(wifi_status_lbl_, lv_color_hex(0x94A3B8), 0);
+            }
+        }
+
+        int total = static_cast<int>(wifi_scan_results_.size());
+        int total_pages = std::max(1, (total + kWifiPageSize - 1) / kWifiPageSize);
+        if (wifi_list_page_ >= total_pages) wifi_list_page_ = total_pages - 1;
+        if (wifi_list_page_ < 0) wifi_list_page_ = 0;
+
+        std::string connected_ssid = wifi.IsConnected() ? wifi.GetSsid() : "";
+        for (int i = 0; i < kWifiPageSize; ++i) {
+            int idx = wifi_list_page_ * kWifiPageSize + i;
+            if (!wifi_row_btns_[i] || !wifi_row_lbls_[i]) continue;
+            if (idx < total) {
+                const auto& item = wifi_scan_results_[idx];
+                std::string disp = item.ssid;
+                if (disp.size() > 16) disp = disp.substr(0, 15) + "~";
+                int pct = std::max(10, std::min(100, (item.rssi + 100) * 2));
+                lv_label_set_text_fmt(wifi_row_lbls_[i], "%s%s (%d%%)",
+                                      disp.c_str(), item.secured ? " *" : "", pct);
+                bool is_cur = (!connected_ssid.empty() && connected_ssid == item.ssid);
+                lv_obj_set_style_bg_color(wifi_row_btns_[i],
+                                          lv_color_hex(is_cur ? 0x064E3B : 0x132038), 0);
+                lv_obj_set_style_border_color(wifi_row_btns_[i],
+                                              lv_color_hex(is_cur ? 0x34D399 : 0x38BDF8), 0);
+                lv_obj_remove_flag(wifi_row_btns_[i], LV_OBJ_FLAG_HIDDEN);
+            } else if (i == 0 && total == 0) {
+                lv_label_set_text(wifi_row_lbls_[i],
+                                  wifi_scanning_.load() ? "검색 중입니다..." : "재검색을 눌러주세요");
+                lv_obj_set_style_bg_color(wifi_row_btns_[i], lv_color_hex(0x1E293B), 0);
+                lv_obj_set_style_border_color(wifi_row_btns_[i], lv_color_hex(0x475569), 0);
+                lv_obj_remove_flag(wifi_row_btns_[i], LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(wifi_row_btns_[i], LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+        if (wifi_page_lbl_) {
+            lv_label_set_text_fmt(wifi_page_lbl_, "%d/%d", wifi_list_page_ + 1, total_pages);
+        }
+    }
+
+    void UpdateKeypadUI() {
+        if (kb_title_lbl_) {
+            if (kb_for_ota_) {
+                lv_label_set_text(kb_title_lbl_, "OTA 주소 입력");
+            } else {
+                std::string s = kb_target_ssid_;
+                if (s.size() > 14) s = s.substr(0, 13) + "~";
+                lv_label_set_text_fmt(kb_title_lbl_, "비번: %s", s.c_str());
+            }
+        }
+        if (kb_preview_lbl_) {
+            std::string shown = kb_text_;
+            if (shown.size() > 18) {
+                shown = "..." + shown.substr(shown.size() - 15);
+            }
+            shown += "_";
+            lv_label_set_text(kb_preview_lbl_, shown.c_str());
+        }
+        if (kb_mode_lbl_) {
+            static const char* kModeNames[3] = {"ABC", "!@#", "abc"};
+            lv_label_set_text(kb_mode_lbl_, kModeNames[kb_mode_ % 3]);
+        }
+        if (kb_submit_lbl_) {
+            lv_label_set_text(kb_submit_lbl_, kb_for_ota_ ? "적용" : "연결");
+        }
+        const char* map = KbMapForMode(kb_mode_);
+        char buf[2] = {0, 0};
+        for (int i = 0; i < kKbKeyCount; ++i) {
+            if (!kb_key_lbls_[i]) continue;
+            buf[0] = map[i];
+            lv_label_set_text(kb_key_lbls_[i], buf);
+        }
+    }
+
+    void OpenKeypadForWifi(const std::string& ssid) {
+        kb_for_ota_ = false;
+        kb_target_ssid_ = ssid;
+        kb_text_.clear();
+        // Pre-fill saved password if this SSID is already stored
+        const auto& saved = SsidManager::GetInstance().GetSsidList();
+        for (const auto& it : saved) {
+            if (it.ssid == ssid) {
+                kb_text_ = it.password;
+                break;
+            }
+        }
+        kb_mode_ = 0;
+        ShowWifiSubView(1);
+    }
+
+    void OpenKeypadForOta() {
+        kb_for_ota_ = true;
+        kb_target_ssid_.clear();
+        kb_text_ = ota_draft_url_.empty() ? "http://" : ota_draft_url_;
+        kb_mode_ = 0;
+        ShowWifiSubView(1);
+    }
+
+    void UpdateOtaUI() {
+        if (ota_cur_lbl_) {
+            if (ota_draft_url_.empty()) {
+                lv_label_set_text(ota_cur_lbl_, "현재: 공식 기본 서버");
+            } else {
+                lv_label_set_text(ota_cur_lbl_, ota_draft_url_.c_str());
+            }
+        }
+    }
+
+    void LoadOtaFromNvs() {
+        Settings settings("wifi", false);
+        ota_draft_url_ = settings.GetString("ota_url");
+    }
+
+    void SaveOtaToNvs(bool reboot_after) {
+        Settings settings("wifi", true);
+        if (ota_draft_url_.empty()) {
+            settings.EraseKey("ota_url");
+        } else {
+            settings.SetString("ota_url", ota_draft_url_);
+        }
+        PlaySfxAsync(kSfxBubbleDoneView());
+        if (reboot_after) {
+            if (ota_cur_lbl_) lv_label_set_text(ota_cur_lbl_, "저장 완료! 재부팅 중...");
+            Application::GetInstance().Schedule([]() {
+                vTaskDelay(pdMS_TO_TICKS(500));
+                Application::GetInstance().Reboot();
+            });
+        } else {
+            if (ota_cur_lbl_) {
+                if (ota_draft_url_.empty()) {
+                    lv_label_set_text(ota_cur_lbl_, "저장됨: 공식 기본 서버");
+                } else {
+                    std::string msg = "저장됨:\n" + ota_draft_url_;
+                    lv_label_set_text(ota_cur_lbl_, msg.c_str());
+                }
+            }
+        }
+    }
+
+    static void WifiScanTask(void* arg) {
+        auto* self = static_cast<CustomLcdDisplay*>(arg);
+        auto& wifi = WifiManager::GetInstance();
+        std::vector<WifiScanItem> found;
+
+        if (wifi.IsInitialized()) {
+            if (wifi.IsConfigMode()) {
+                wifi.StopConfigAp();
+            }
+            wifi.StopStation();
+            vTaskDelay(pdMS_TO_TICKS(100));
+
+            esp_wifi_set_mode(WIFI_MODE_STA);
+            if (esp_wifi_start() == ESP_OK) {
+                wifi_scan_config_t scan_cfg = {};
+                scan_cfg.show_hidden = false;
+                if (esp_wifi_scan_start(&scan_cfg, true) == ESP_OK) {
+                    uint16_t ap_count = 0;
+                    esp_wifi_scan_get_ap_num(&ap_count);
+                    if (ap_count > 24) ap_count = 24;
+                    if (ap_count > 0) {
+                        std::vector<wifi_ap_record_t> recs(ap_count);
+                        if (esp_wifi_scan_get_ap_records(&ap_count, recs.data()) == ESP_OK) {
+                            std::sort(recs.begin(), recs.begin() + ap_count,
+                                      [](const wifi_ap_record_t& a, const wifi_ap_record_t& b) {
+                                          return a.rssi > b.rssi;
+                                      });
+                            for (uint16_t i = 0; i < ap_count; ++i) {
+                                std::string s(reinterpret_cast<const char*>(recs[i].ssid));
+                                if (s.empty()) continue;
+                                bool dup = false;
+                                for (const auto& ex : found) {
+                                    if (ex.ssid == s) {
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if (!dup) {
+                                    found.push_back({s, recs[i].rssi, recs[i].authmode != WIFI_AUTH_OPEN});
+                                }
+                                if (found.size() >= 12) break;
+                            }
+                        }
+                    }
+                }
+                esp_wifi_stop();
+            }
+
+            // Reconnect to saved station cleanly in background if user doesn't pick a new one
+            if (!SsidManager::GetInstance().GetSsidList().empty()) {
+                wifi.StartStation();
+            }
+        }
+
+        self->wifi_scanning_.store(false);
+        Application::GetInstance().Schedule([self, found]() {
+            DisplayLockGuard lock(self);
+            self->wifi_scan_results_ = found;
+            self->wifi_list_page_ = 0;
+            self->UpdateWifiListUI();
+        });
+        vTaskDelete(nullptr);
+    }
+
+    void StartWifiScan() {
+        bool expected = false;
+        if (wifi_scanning_.compare_exchange_strong(expected, true)) {
+            UpdateWifiListUI();
+            if (xTaskCreate(WifiScanTask, "wifi_scan", 6144, this, 2, nullptr) != pdPASS) {
+                wifi_scanning_.store(false);
+                UpdateWifiListUI();
+            }
+        }
+    }
+
+    static void WifiConnectTask(void* arg) {
+        auto* req = static_cast<WifiConnectReq*>(arg);
+        auto* self = req->self;
+        std::string ssid = req->ssid;
+        std::string password = req->password;
+        delete req;
+
+        auto& ssid_mgr = SsidManager::GetInstance();
+        ssid_mgr.AddSsid(ssid, password);
+        const auto& list = ssid_mgr.GetSsidList();
+        for (int i = 0; i < static_cast<int>(list.size()); ++i) {
+            if (list[i].ssid == ssid) {
+                ssid_mgr.SetDefaultSsid(i);
+                break;
+            }
+        }
+
+        auto& wifi = WifiManager::GetInstance();
+        if (wifi.IsInitialized()) {
+            if (wifi.IsConfigMode()) {
+                wifi.StopConfigAp();
+            }
+            wifi.StopStation();
+            vTaskDelay(pdMS_TO_TICKS(150));
+            wifi.StartStation();
+        }
+
+        bool ok = false;
+        for (int i = 0; i < 24; ++i) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+            if (wifi.IsConnected() && wifi.GetSsid() == ssid) {
+                ok = true;
+                break;
+            }
+        }
+
+        self->wifi_connecting_.store(false);
+        Application::GetInstance().Schedule([self, ssid, ok]() {
+            {
+                DisplayLockGuard lock(self);
+                self->UpdateWifiListUI();
+                if (!ok && self->wifi_status_lbl_) {
+                    lv_label_set_text(self->wifi_status_lbl_, "연결 실패 (비번 확인)");
+                    lv_obj_set_style_text_color(self->wifi_status_lbl_, lv_color_hex(0xFB7185), 0);
+                }
+            }
+            if (ok) {
+                PlaySfxAsync(kSfxBubbleDoneView());
+                self->ShowNotification(("Wi-Fi 연결됨: " + ssid).c_str(), 3000);
+            } else {
+                PlaySfxAsync(kSfxClickOffView());
+                self->ShowNotification("연결 실패 - 비번 확인", 3000);
+            }
+        });
+        vTaskDelete(nullptr);
+    }
+
+    void StartWifiConnect(const std::string& ssid, const std::string& password) {
+        if (ssid.empty()) return;
+        bool expected = false;
+        if (wifi_connecting_.compare_exchange_strong(expected, true)) {
+            kb_target_ssid_ = ssid;
+            ShowWifiSubView(0);
+            auto* req = new WifiConnectReq{this, ssid, password};
+            if (xTaskCreate(WifiConnectTask, "wifi_conn", 6144, req, 2, nullptr) != pdPASS) {
+                delete req;
+                wifi_connecting_.store(false);
+                UpdateWifiListUI();
+            }
         }
     }
 
@@ -685,6 +1063,14 @@ private:
         });
     }
 
+    bool CanNativeInteract() const {
+        auto st = Application::GetInstance().GetDeviceState();
+        return st != kDeviceStateListening &&
+               st != kDeviceStateSpeaking &&
+               st != kDeviceStateUpgrading &&
+               st != kDeviceStateNotifying;
+    }
+
     // ===== Home Native 0ms Petting & Shake (Face + Cute Robot SFX only) =====
     void TriggerNativeReaction(const char* emotion, std::string_view sfx) {
         last_poke_us_ = esp_timer_get_time();
@@ -701,9 +1087,9 @@ private:
 
     void ClearNativePokeOverlay() {
         poke_active_ = false;
-        if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+        if (CanNativeInteract()) {
             Application::GetInstance().Schedule([this]() {
-                if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+                if (CanNativeInteract()) {
                     SetEmotion("neutral");
                 }
             });
@@ -716,7 +1102,7 @@ private:
         if (self->top_page_ != kPageHome || self->active_app_ != kAppNone || self->IsCardOpen()) return;
         if (self->IsQuickOpen() || self->IsFlashlightOpen()) return;
         if (esp_timer_get_time() - self->last_gesture_us_ < 320000) return;
-        if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) return;
+        if (!self->CanNativeInteract()) return;
 
         lv_indev_t* indev = lv_indev_active();
         if (indev == nullptr) return;
@@ -828,6 +1214,7 @@ private:
             lv_obj_t* views[] = {
                 app_weather_view_, app_schedule_view_, app_alarm_view_, app_timer_view_,
                 app_calc_view_, app_crosshair_view_, app_fidget_view_, app_settings_view_,
+                app_wifi_view_,
             };
             for (lv_obj_t* v : views) {
                 if (!v) continue;
@@ -871,6 +1258,14 @@ private:
                 show_only(app_settings_view_);
                 UpdateSettingsUI();
                 break;
+            case kAppWifi:
+                show_only(app_wifi_view_);
+                LoadOtaFromNvs();
+                ShowWifiSubView(0);
+                if (trigger_fetch && wifi_scan_results_.empty()) {
+                    StartWifiScan();
+                }
+                break;
             default:
                 active_app_ = kAppNone;
                 break;
@@ -889,6 +1284,15 @@ private:
         }
         if (IsCardOpen()) {
             HideCard();
+            SyncVisibleLayers();
+            return;
+        }
+        if (active_app_ == kAppWifi) {
+            if (wifi_subview_ != 0) {
+                ShowWifiSubView(0);
+                return;
+            }
+            active_app_ = kAppNone;
             SyncVisibleLayers();
             return;
         }
@@ -1458,12 +1862,11 @@ private:
             return;
         }
 
-        // 4) Home Companion Shake Reaction
+        // 4) Home Companion Shake Reaction (works offline too!)
         if (active_app_ == kAppNone && top_page_ == kPageHome && !IsQuickOpen() && !IsFlashlightOpen() && !IsCardOpen()) {
             float mag = std::sqrt(ax * ax + ay * ay + az * az);
             int64_t now = esp_timer_get_time();
-            if (mag > 2.15f && (now - last_shake_us_ > 2800000LL) &&
-                Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+            if (mag > 2.15f && (now - last_shake_us_ > 2800000LL) && CanNativeInteract()) {
                 last_shake_us_ = now;
                 int pick = static_cast<int>((now / 97) % 3);
                 TriggerNativeReaction(pick == 2 ? "angry" : "shocked", kSfxShakeView());
@@ -2277,8 +2680,8 @@ private:
             }
         }, LV_EVENT_VALUE_CHANGED, this);
 
-        lv_obj_t* wf_btn = CreatePillBtn(app_settings_view_, "Wi-Fi 변경", 142, 48, 0x1E3A8A, 0x60A5FA, [](lv_event_t* e) {
-            static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->TriggerWifiConfig();
+        lv_obj_t* wf_btn = CreatePillBtn(app_settings_view_, "Wi-Fi/OTA", 142, 48, 0x1E3A8A, 0x60A5FA, [](lv_event_t* e) {
+            static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->OpenApp(kAppWifi);
         }, this);
         lv_obj_align(wf_btn, LV_ALIGN_BOTTOM_MID, -78, -58);
 
@@ -2287,7 +2690,261 @@ private:
         }, this);
         lv_obj_align(rb_btn, LV_ALIGN_BOTTOM_MID, 76, -58);
 
+        // ---- 9. On-Board Wi-Fi Scanner, Touch Keypad & OTA URL Manager ----
+        app_wifi_view_ = make_view(0x060B18);
+        BuildWifiManagerView(app_wifi_view_);
+
         lv_obj_add_flag(app_panel_, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    void BuildWifiManagerView(lv_obj_t* parent) {
+        auto make_sub = [&]() -> lv_obj_t* {
+            lv_obj_t* p = lv_obj_create(parent);
+            MakeFullscreenPanel(p, 0x060B18);
+            lv_obj_add_flag(p, LV_OBJ_FLAG_HIDDEN);
+            return p;
+        };
+
+        // ---- Sub-view 0: Wi-Fi Scan List ----
+        wifi_list_box_ = make_sub();
+        lv_obj_t* whdr = lv_label_create(wifi_list_box_);
+        lv_label_set_text(whdr, "Wi-Fi 설정");
+        lv_obj_set_style_text_color(whdr, lv_color_hex(0x5CE1FF), 0);
+        lv_obj_align(whdr, LV_ALIGN_TOP_MID, 0, 22);
+
+        wifi_status_lbl_ = lv_label_create(wifi_list_box_);
+        lv_label_set_text(wifi_status_lbl_, "준비 중...");
+        lv_obj_set_style_text_color(wifi_status_lbl_, lv_color_hex(0x94A3B8), 0);
+        lv_obj_align(wifi_status_lbl_, LV_ALIGN_TOP_MID, 0, 58);
+
+        for (int i = 0; i < kWifiPageSize; ++i) {
+            lv_obj_t* lbl = nullptr;
+            lv_obj_t* row = CreatePillBtn(wifi_list_box_, "", 330, 46, 0x132038, 0x38BDF8, [](lv_event_t* e) {
+                auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+                if (esp_timer_get_time() - self->last_gesture_us_ < 250000) return;
+                if (self->wifi_scanning_.load() || self->wifi_connecting_.load()) return;
+                int slot = static_cast<int>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(lv_event_get_target_obj(e))));
+                int idx = self->wifi_list_page_ * kWifiPageSize + slot;
+                if (idx < 0 || idx >= static_cast<int>(self->wifi_scan_results_.size())) {
+                    self->StartWifiScan();
+                    return;
+                }
+                const auto& ap = self->wifi_scan_results_[idx];
+                PlaySfxAsync(kSfxClickOnView());
+                if (!ap.secured) {
+                    self->StartWifiConnect(ap.ssid, "");
+                } else {
+                    self->OpenKeypadForWifi(ap.ssid);
+                }
+            }, this, &lbl);
+            lv_obj_set_user_data(row, reinterpret_cast<void*>(static_cast<intptr_t>(i)));
+            lv_obj_align(row, LV_ALIGN_TOP_MID, 0, 96 + i * 54);
+            wifi_row_btns_[i] = row;
+            wifi_row_lbls_[i] = lbl;
+        }
+
+        lv_obj_t* prev_btn = CreatePillBtn(wifi_list_box_, "<", 56, 42, 0x1E293B, 0x475569, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            if (self->wifi_list_page_ > 0) {
+                self->wifi_list_page_--;
+                PlaySfxAsync(kSfxDialTickView());
+                self->UpdateWifiListUI();
+            }
+        }, this);
+        lv_obj_align(prev_btn, LV_ALIGN_TOP_MID, -120, 318);
+
+        lv_obj_t* scan_btn = CreatePillBtn(wifi_list_box_, "재검색", 124, 42, 0x1D4ED8, 0x60A5FA, [](lv_event_t* e) {
+            PlaySfxAsync(kSfxClickOnView());
+            static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->StartWifiScan();
+        }, this);
+        lv_obj_align(scan_btn, LV_ALIGN_TOP_MID, -18, 318);
+
+        wifi_page_lbl_ = lv_label_create(wifi_list_box_);
+        lv_label_set_text(wifi_page_lbl_, "1/1");
+        lv_obj_set_style_text_color(wifi_page_lbl_, lv_color_hex(0x94A3B8), 0);
+        lv_obj_align(wifi_page_lbl_, LV_ALIGN_TOP_MID, 66, 326);
+
+        lv_obj_t* next_btn = CreatePillBtn(wifi_list_box_, ">", 56, 42, 0x1E293B, 0x475569, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            int total = static_cast<int>(self->wifi_scan_results_.size());
+            int max_p = std::max(0, (total + kWifiPageSize - 1) / kWifiPageSize - 1);
+            if (self->wifi_list_page_ < max_p) {
+                self->wifi_list_page_++;
+                PlaySfxAsync(kSfxDialTickView());
+                self->UpdateWifiListUI();
+            }
+        }, this);
+        lv_obj_align(next_btn, LV_ALIGN_TOP_MID, 120, 318);
+
+        lv_obj_t* ota_btn = CreatePillBtn(wifi_list_box_, "OTA 서버", 132, 44, 0x4C1D95, 0xC084FC, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            PlaySfxAsync(kSfxClickOnView());
+            self->LoadOtaFromNvs();
+            self->ShowWifiSubView(2);
+        }, this);
+        lv_obj_align(ota_btn, LV_ALIGN_TOP_MID, -72, 372);
+
+        lv_obj_t* ap_btn = CreatePillBtn(wifi_list_box_, "폰 연동", 120, 44, 0x1E293B, 0x64748B, [](lv_event_t* e) {
+            static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->TriggerWifiHotspot();
+        }, this);
+        lv_obj_align(ap_btn, LV_ALIGN_TOP_MID, 66, 372);
+
+        // ---- Sub-view 1: Circular On-Board Touch Keypad (QWERTY + 0-9 + Symbols) ----
+        wifi_kb_box_ = make_sub();
+        kb_title_lbl_ = lv_label_create(wifi_kb_box_);
+        lv_label_set_text(kb_title_lbl_, "비밀번호 입력");
+        lv_obj_set_style_text_color(kb_title_lbl_, lv_color_hex(0x5CE1FF), 0);
+        lv_obj_align(kb_title_lbl_, LV_ALIGN_TOP_MID, 0, 20);
+
+        lv_obj_t* prev_box = lv_obj_create(wifi_kb_box_);
+        lv_obj_set_size(prev_box, 300, 40);
+        lv_obj_set_style_radius(prev_box, 14, 0);
+        lv_obj_set_style_bg_color(prev_box, lv_color_hex(0x0F172A), 0);
+        lv_obj_set_style_border_width(prev_box, 2, 0);
+        lv_obj_set_style_border_color(prev_box, lv_color_hex(0x38BDF8), 0);
+        lv_obj_set_style_pad_all(prev_box, 0, 0);
+        lv_obj_remove_flag(prev_box, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_align(prev_box, LV_ALIGN_TOP_MID, 0, 58);
+
+        kb_preview_lbl_ = lv_label_create(prev_box);
+        lv_label_set_text(kb_preview_lbl_, "_");
+        lv_obj_set_style_text_color(kb_preview_lbl_, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_center(kb_preview_lbl_);
+
+        static const int kRowCounts[4] = {10, 9, 9, 10};
+        static const int kRowKeyW[4] = {35, 39, 39, 35};
+        static const int kRowPitch[4] = {37, 42, 42, 37};
+        int key_idx = 0;
+        for (int r = 0; r < 4; ++r) {
+            int cnt = kRowCounts[r];
+            int kw = kRowKeyW[r];
+            int pitch = kRowPitch[r];
+            int start_x = -((cnt - 1) * pitch) / 2;
+            int y_pos = 112 + r * 50;
+            for (int c = 0; c < cnt; ++c) {
+                lv_obj_t* klbl = nullptr;
+                uint32_t kbg = (r == 3) ? 0x16263E : 0x1E293B;
+                uint32_t kbrd = (r == 3) ? 0x38BDF8 : 0x475569;
+                lv_obj_t* kbtn = CreatePillBtn(wifi_kb_box_, "", kw, 44, kbg, kbrd, [](lv_event_t* e) {
+                    auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+                    if (esp_timer_get_time() - self->last_gesture_us_ < 180000) return;
+                    int idx = static_cast<int>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(lv_event_get_target_obj(e))));
+                    if (idx < 0 || idx >= kKbKeyCount) return;
+                    size_t max_len = self->kb_for_ota_ ? 96 : 63;
+                    if (self->kb_text_.size() < max_len) {
+                        self->kb_text_.push_back(KbMapForMode(self->kb_mode_)[idx]);
+                        PlaySfxAsync(kSfxDialTickView());
+                        self->UpdateKeypadUI();
+                    }
+                }, this, &klbl);
+                lv_obj_set_style_radius(kbtn, 10, 0);
+                lv_obj_set_user_data(kbtn, reinterpret_cast<void*>(static_cast<intptr_t>(key_idx)));
+                lv_obj_align(kbtn, LV_ALIGN_TOP_MID, start_x + c * pitch, y_pos);
+                kb_key_lbls_[key_idx] = klbl;
+                key_idx++;
+            }
+        }
+
+        lv_obj_t* mode_btn = CreatePillBtn(wifi_kb_box_, "ABC", 84, 46, 0x3B1E6E, 0xA78BFA, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            self->kb_mode_ = (self->kb_mode_ + 1) % 3;
+            PlaySfxAsync(kSfxDialTickView());
+            self->UpdateKeypadUI();
+        }, this, &kb_mode_lbl_);
+        lv_obj_align(mode_btn, LV_ALIGN_TOP_MID, -108, 318);
+
+        lv_obj_t* bs_btn = CreatePillBtn(wifi_kb_box_, "지움", 84, 46, 0x334155, 0x94A3B8, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            if (!self->kb_text_.empty()) {
+                self->kb_text_.pop_back();
+                PlaySfxAsync(kSfxClickOffView());
+                self->UpdateKeypadUI();
+            }
+        }, this);
+        lv_obj_align(bs_btn, LV_ALIGN_TOP_MID, -14, 318);
+
+        lv_obj_t* ok_btn = CreatePillBtn(wifi_kb_box_, "연결", 112, 46, 0x059669, 0x34D399, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            PlaySfxAsync(kSfxClickOnView());
+            if (self->kb_for_ota_) {
+                self->ota_draft_url_ = self->kb_text_;
+                self->SaveOtaToNvs(false);
+                self->ShowWifiSubView(2);
+            } else {
+                self->StartWifiConnect(self->kb_target_ssid_, self->kb_text_);
+            }
+        }, this, &kb_submit_lbl_);
+        lv_obj_align(ok_btn, LV_ALIGN_TOP_MID, 94, 318);
+
+        lv_obj_t* cancel_btn = CreatePillBtn(wifi_kb_box_, "취소", 104, 42, 0x1E293B, 0x64748B, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            PlaySfxAsync(kSfxClickOffView());
+            self->ShowWifiSubView(self->kb_for_ota_ ? 2 : 0);
+        }, this);
+        lv_obj_align(cancel_btn, LV_ALIGN_TOP_MID, -60, 374);
+
+        lv_obj_t* clr_btn = CreatePillBtn(wifi_kb_box_, "전체지움", 114, 42, 0x4C1D24, 0xFB7185, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            self->kb_text_.clear();
+            PlaySfxAsync(kSfxClickOffView());
+            self->UpdateKeypadUI();
+        }, this);
+        lv_obj_align(clr_btn, LV_ALIGN_TOP_MID, 60, 374);
+
+        // ---- Sub-view 2: OTA Server URL Editor ----
+        wifi_ota_box_ = make_sub();
+        lv_obj_t* ohdr = lv_label_create(wifi_ota_box_);
+        lv_label_set_text(ohdr, "OTA 서버 설정");
+        lv_obj_set_style_text_color(ohdr, lv_color_hex(0xC084FC), 0);
+        lv_obj_align(ohdr, LV_ALIGN_TOP_MID, 0, 26);
+
+        lv_obj_t* ocard = lv_obj_create(wifi_ota_box_);
+        lv_obj_set_size(ocard, 326, 76);
+        lv_obj_set_style_radius(ocard, 18, 0);
+        lv_obj_set_style_bg_color(ocard, lv_color_hex(0x14132E), 0);
+        lv_obj_set_style_border_width(ocard, 2, 0);
+        lv_obj_set_style_border_color(ocard, lv_color_hex(0x6D28D9), 0);
+        lv_obj_set_style_pad_all(ocard, 8, 0);
+        lv_obj_remove_flag(ocard, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_align(ocard, LV_ALIGN_TOP_MID, 0, 68);
+
+        ota_cur_lbl_ = lv_label_create(ocard);
+        lv_obj_set_width(ota_cur_lbl_, 302);
+        lv_label_set_long_mode(ota_cur_lbl_, LV_LABEL_LONG_WRAP);
+        lv_obj_set_style_text_align(ota_cur_lbl_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_color(ota_cur_lbl_, lv_color_hex(0xE2E8F0), 0);
+        lv_obj_center(ota_cur_lbl_);
+
+        lv_obj_t* p_home = CreatePillBtn(wifi_ota_box_, "집 PC (192.168.219.100)", 294, 48, 0x1D4ED8, 0x60A5FA, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            self->ota_draft_url_ = "http://192.168.219.100:8003/xiaozhi/ota/";
+            self->SaveOtaToNvs(false);
+        }, this);
+        lv_obj_align(p_home, LV_ALIGN_TOP_MID, 0, 158);
+
+        lv_obj_t* p_def = CreatePillBtn(wifi_ota_box_, "공식 서버 (기본값)", 294, 48, 0x0F766E, 0x2DD4BF, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            self->ota_draft_url_.clear();
+            self->SaveOtaToNvs(false);
+        }, this);
+        lv_obj_align(p_def, LV_ALIGN_TOP_MID, 0, 216);
+
+        lv_obj_t* p_custom = CreatePillBtn(wifi_ota_box_, "직접 입력 (키보드)", 294, 48, 0x4C1D95, 0xC084FC, [](lv_event_t* e) {
+            PlaySfxAsync(kSfxClickOnView());
+            static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->OpenKeypadForOta();
+        }, this);
+        lv_obj_align(p_custom, LV_ALIGN_TOP_MID, 0, 274);
+
+        lv_obj_t* p_reboot = CreatePillBtn(wifi_ota_box_, "저장+재부팅", 148, 46, 0x059669, 0x34D399, [](lv_event_t* e) {
+            static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->SaveOtaToNvs(true);
+        }, this);
+        lv_obj_align(p_reboot, LV_ALIGN_TOP_MID, -74, 342);
+
+        lv_obj_t* p_back = CreatePillBtn(wifi_ota_box_, "뒤로", 112, 46, 0x334155, 0x64748B, [](lv_event_t* e) {
+            PlaySfxAsync(kSfxClickOffView());
+            static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->ShowWifiSubView(0);
+        }, this);
+        lv_obj_align(p_back, LV_ALIGN_TOP_MID, 68, 342);
     }
 
     // ===== Galaxy Watch Style Quick Panel (Swipe Down from top) =====
@@ -2360,7 +3017,9 @@ private:
         lv_obj_align(quick_bright_btn_, LV_ALIGN_CENTER, -98, 20);
 
         lv_obj_t* q_wifi = CreateRoundToggle(quick_panel_, "Wi-Fi", 84, 0x1E3A8A, 0x60A5FA, [](lv_event_t* e) {
-            static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->TriggerWifiConfig();
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            PlaySfxAsync(kSfxClickOnView());
+            self->OpenApp(kAppWifi);
         }, this);
         lv_obj_align(q_wifi, LV_ALIGN_CENTER, 0, 20);
 
@@ -2593,6 +3252,11 @@ public:
             OpenApp(kAppSettings, false);
             return "설정 화면을 열었습니다.";
         }
+        if (name == "wifi" || name == "ota") {
+            DisplayLockGuard lock(this);
+            OpenApp(kAppWifi, true);
+            return "Wi-Fi 및 OTA 설정 화면을 열었습니다.";
+        }
 
         // Fallback: PC rendered card (e.g. coupang product images)
         {
@@ -2643,6 +3307,18 @@ public:
         anim_timer_ = lv_timer_create([](lv_timer_t* t) {
             static_cast<CustomLcdDisplay*>(lv_timer_get_user_data(t))->OnAnimTick();
         }, 125, this);
+    }
+
+    virtual bool SetEmotion(const char* emotion) override {
+        // Keep the cute animated robot face alive even when offline or server is unreachable
+        if (emotion != nullptr &&
+            (strcmp(emotion, "cloud_off") == 0 ||
+             strcmp(emotion, "cancel") == 0 ||
+             strcmp(emotion, "warning") == 0 ||
+             strcmp(emotion, "gear") == 0)) {
+            return SpiLcdDisplay::SetEmotion("neutral");
+        }
+        return SpiLcdDisplay::SetEmotion(emotion);
     }
 
     virtual void SetChatMessage(const char* role, const char* content) override {
@@ -2752,13 +3428,15 @@ private:
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
-            if (app.GetDeviceState() == kDeviceStateStarting) {
-                EnterWifiConfigMode();
-                return;
-            }
-            // If user is inside Fidget Hub / App / Quick Panel, BOOT button cleanly exits to Home!
+            // If user is inside Fidget Hub / App / Quick Panel / Wi-Fi UI, BOOT button cleanly exits to Home!
             if (display_ && display_->IsInsideSubScreen()) {
                 display_->ShowPageByVoice(0);
+                return;
+            }
+            if (app.GetDeviceState() == kDeviceStateStarting) {
+                if (display_) {
+                    display_->ShowCardByVoice("wifi");
+                }
                 return;
             }
             app.ToggleChatState();

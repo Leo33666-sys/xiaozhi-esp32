@@ -504,7 +504,7 @@ void Application::CheckAssetsVersion() {
 }
 
 void Application::CheckNewVersion() {
-    const int MAX_RETRY = 10;
+    const int MAX_RETRY = 6;
     int retry_count = 0;
     int retry_delay = 10;  // Initial retry delay in seconds
 
@@ -516,39 +516,33 @@ void Application::CheckNewVersion() {
         auto check = ota_->CheckVersion();
         if (!check) {
             retry_count++;
+            const auto& err = check.error();
+            ESP_LOGW(TAG, "Check new version failed (%s), retry in %d seconds (%d/%d)",
+                     err.ToString().c_str(), retry_delay, retry_count, MAX_RETRY);
+
+            // Keep the cute animated robot face visible in offline mode instead of replacing it
+            // with cloud_off error icons or loud alert chimes.
+            display->SetEmotion("neutral");
+            display->SetChatMessage("system", "");
+            display->SetStatus("오프라인");
+            if (retry_count == 1) {
+                display->ShowNotification("오프라인 모드 (서버 대기 중)", 3500);
+            }
+
             if (retry_count >= MAX_RETRY) {
-                ESP_LOGE(TAG, "Too many retries, exit version check");
+                ESP_LOGW(TAG, "Server unreachable after %d retries, continuing in offline companion mode",
+                         MAX_RETRY);
                 return;
             }
 
-            const auto& err = check.error();
-            char error_message[160];
-            int error_message_length =
-                snprintf(error_message, sizeof(error_message), "%s", err.ToString().c_str());
-            if (error_message_length < 0 ||
-                error_message_length >= static_cast<int>(sizeof(error_message))) {
-                snprintf(error_message, sizeof(error_message), "%s", err.Message());
-            }
-
-            char buffer[320];
-            int alert_message_length =
-                snprintf(buffer, sizeof(buffer), Lang::Strings::CHECK_NEW_VERSION_FAILED,
-                         retry_delay, error_message);
-            if (alert_message_length < 0 ||
-                alert_message_length >= static_cast<int>(sizeof(buffer))) {
-                snprintf(buffer, sizeof(buffer), "%s", err.Message());
-            }
-            Alert(Lang::Strings::ERROR, buffer, "cloud_off", Lang::Sounds::OGG_EXCLAMATION);
-
-            ESP_LOGW(TAG, "Check new version failed, retry in %d seconds (%d/%d)", retry_delay,
-                     retry_count, MAX_RETRY);
             for (int i = 0; i < retry_delay; i++) {
                 vTaskDelay(pdMS_TO_TICKS(1000));
-                if (GetDeviceState() == kDeviceStateIdle) {
-                    break;
+                auto st = GetDeviceState();
+                if (st == kDeviceStateIdle || st == kDeviceStateWifiConfiguring) {
+                    return;
                 }
             }
-            retry_delay *= 2;  // Double the retry delay
+            retry_delay = (retry_delay < 20) ? (retry_delay + 5) : 20;
             continue;
         }
         retry_count = 0;
