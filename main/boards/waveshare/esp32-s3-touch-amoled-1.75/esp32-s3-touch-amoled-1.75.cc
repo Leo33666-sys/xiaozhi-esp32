@@ -228,7 +228,30 @@ private:
     std::string weather_hum_ = "-";
     std::string weather_updated_ = "--:--";
 
-    // Schedule UI
+    // Memo Pad + Schedule UI (0ms 2-Tab: 0=Memo Pad, 1=Schedule & Alarms)
+    struct MemoItem {
+        std::string id;
+        std::string text;
+        std::string when;
+    };
+    struct MemoDelReq {
+        CustomLcdDisplay* self;
+        std::string memo_id;
+    };
+    static constexpr int kMemoPerPage = 2;
+    int sched_subpage_ = 0;  // 0: Memo Pad, 1: Schedule & Alarms
+    int memo_page_ = 0;
+    int memo_del_confirm_idx_ = -1;
+    std::vector<MemoItem> memos_;
+    lv_obj_t* memo_box_ = nullptr;
+    lv_obj_t* sched_box_ = nullptr;
+    lv_obj_t* memo_hdr_lbl_ = nullptr;
+    lv_obj_t* memo_page_lbl_ = nullptr;
+    lv_obj_t* memo_row_boxes_[kMemoPerPage] = {nullptr};
+    lv_obj_t* memo_row_when_[kMemoPerPage] = {nullptr};
+    lv_obj_t* memo_row_text_[kMemoPerPage] = {nullptr};
+    lv_obj_t* memo_row_del_[kMemoPerPage] = {nullptr};
+    lv_obj_t* memo_row_del_lbl_[kMemoPerPage] = {nullptr};
     lv_obj_t* schedule_date_lbl_ = nullptr;
     lv_obj_t* schedule_body_lbl_ = nullptr;
     std::string schedule_text_ = "일정 불러오는 중...";
@@ -397,6 +420,7 @@ private:
     struct CpProduct {
         std::string name;
         std::string price;
+        std::string sub;
         bool rocket = false;
     };
     struct CpCartItem {
@@ -423,8 +447,15 @@ private:
     lv_obj_t* cp_thumb_img_ = nullptr;
     lv_obj_t* cp_name_lbl_ = nullptr;
     lv_obj_t* cp_price_lbl_ = nullptr;
+    lv_obj_t* cp_sub_lbl_ = nullptr;
+    lv_obj_t* cp_q_dn_btn_ = nullptr;
+    lv_obj_t* cp_q_up_btn_ = nullptr;
     lv_obj_t* cp_qty_lbl_ = nullptr;
+    lv_obj_t* cp_cart_btn_ = nullptr;
+    lv_obj_t* cp_add_btn_ = nullptr;
+    lv_obj_t* cp_naver_hint_lbl_ = nullptr;
     lv_obj_t* cp_toast_lbl_ = nullptr;
+    std::string cp_source_ = "coupang";
 
     lv_obj_t* cp_cart_box_ = nullptr;
     lv_obj_t* cp_cart_hdr_lbl_ = nullptr;
@@ -731,6 +762,7 @@ private:
         std::string humidity;
         std::string time_str;
         std::vector<WeatherDay> weekly;
+        std::vector<MemoItem> memos;
         bool ok = false;
     };
 
@@ -749,7 +781,7 @@ private:
                 esp_http_client_fetch_headers(client);
                 char buf[512];
                 int n = 0;
-                while ((n = esp_http_client_read(client, buf, sizeof(buf) - 1)) > 0 && resp.size() < 8192) {
+                while ((n = esp_http_client_read(client, buf, sizeof(buf) - 1)) > 0 && resp.size() < 12288) {
                     buf[n] = '\0';
                     resp.append(buf, n);
                 }
@@ -797,6 +829,22 @@ private:
                 out.weekly.push_back(std::move(wd));
             }
         }
+        cJSON* marr = cJSON_GetObjectItem(root, "memos");
+        if (cJSON_IsArray(marr)) {
+            int mn = cJSON_GetArraySize(marr);
+            for (int i = 0; i < mn && i < 12; ++i) {
+                cJSON* item = cJSON_GetArrayItem(marr, i);
+                if (!cJSON_IsObject(item)) continue;
+                MemoItem mi;
+                cJSON* jid = cJSON_GetObjectItem(item, "id");
+                cJSON* jtxt = cJSON_GetObjectItem(item, "text");
+                cJSON* jwh = cJSON_GetObjectItem(item, "when");
+                if (cJSON_IsString(jid) && jid->valuestring) mi.id = jid->valuestring;
+                if (cJSON_IsString(jtxt) && jtxt->valuestring) mi.text = jtxt->valuestring;
+                if (cJSON_IsString(jwh) && jwh->valuestring) mi.when = jwh->valuestring;
+                if (!mi.text.empty()) out.memos.push_back(std::move(mi));
+            }
+        }
         out.ok = !out.weather.empty() || !out.schedule.empty();
         cJSON_Delete(root);
         return out;
@@ -814,6 +862,8 @@ private:
             if (!s.humidity.empty()) weather_hum_ = s.humidity;
             if (!s.time_str.empty()) weather_updated_ = s.time_str;
             if (!s.weekly.empty()) weather_weekly_ = s.weekly;
+            memos_ = s.memos;
+            memo_del_confirm_idx_ = -1;
         } else {
             if (weather_text_ == "날씨 불러오는 중...") {
                 weather_desc_ = "PC 연결 확인";
@@ -850,7 +900,57 @@ private:
         }
     }
 
-    // ===== Native 0ms Coupang App Helpers =====
+    static void MemoDeleteTask(void* arg) {
+        auto* req = static_cast<MemoDelReq*>(arg);
+        auto* self = req->self;
+        std::string mid = req->memo_id;
+        delete req;
+
+        std::string url = std::string(CARD_SERVER_BASE) + "/api/memo/delete?id=" + mid;
+        std::string body = HttpGetString(url, 6000);
+        std::vector<MemoItem> updated;
+        bool ok = false;
+        if (!body.empty()) {
+            cJSON* root = cJSON_Parse(body.c_str());
+            if (root) {
+                ok = cJSON_IsTrue(cJSON_GetObjectItem(root, "ok"));
+                cJSON* marr = cJSON_GetObjectItem(root, "memos");
+                if (cJSON_IsArray(marr)) {
+                    int mn = cJSON_GetArraySize(marr);
+                    for (int i = 0; i < mn && i < 12; ++i) {
+                        cJSON* item = cJSON_GetArrayItem(marr, i);
+                        if (!cJSON_IsObject(item)) continue;
+                        MemoItem mi;
+                        cJSON* jid = cJSON_GetObjectItem(item, "id");
+                        cJSON* jtxt = cJSON_GetObjectItem(item, "text");
+                        cJSON* jwh = cJSON_GetObjectItem(item, "when");
+                        if (cJSON_IsString(jid) && jid->valuestring) mi.id = jid->valuestring;
+                        if (cJSON_IsString(jtxt) && jtxt->valuestring) mi.text = jtxt->valuestring;
+                        if (cJSON_IsString(jwh) && jwh->valuestring) mi.when = jwh->valuestring;
+                        if (!mi.text.empty()) updated.push_back(std::move(mi));
+                    }
+                }
+                cJSON_Delete(root);
+            }
+        }
+        Application::GetInstance().Schedule([self, ok, updated]() {
+            DisplayLockGuard lock(self);
+            if (ok) self->memos_ = updated;
+            self->memo_del_confirm_idx_ = -1;
+            self->UpdateScheduleUI();
+        });
+        vTaskDelete(nullptr);
+    }
+
+    void RequestMemoDelete(const std::string& memo_id) {
+        if (memo_id.empty()) return;
+        auto* req = new MemoDelReq{this, memo_id};
+        if (xTaskCreate(MemoDeleteTask, "memo_del", 4096, req, 2, nullptr) != pdPASS) {
+            delete req;
+        }
+    }
+
+    // ===== Native 0ms Coupang / Naver Shopping App Helpers =====
     static std::string HttpGetString(const std::string& url, int timeout_ms = 6000) {
         std::string resp;
         esp_http_client_config_t cfg = {};
@@ -948,18 +1048,36 @@ private:
             return;
         }
 
-        // Browse view (continuous 1..15 items, 0ms swipe!)
+        // Browse view (continuous 1..15 items, 0ms swipe! Supports both COUPANG and NAVER)
         lv_obj_add_flag(cp_cart_box_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(cp_browse_box_, LV_OBJ_FLAG_HIDDEN);
 
+        bool is_naver = (cp_source_ == "naver");
+        auto set_vis = [](lv_obj_t* o, bool show) {
+            if (!o) return;
+            if (show) lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+        };
+        set_vis(cp_q_dn_btn_, !is_naver);
+        set_vis(cp_q_up_btn_, !is_naver);
+        set_vis(cp_qty_lbl_, !is_naver);
+        set_vis(cp_cart_btn_, !is_naver);
+        set_vis(cp_add_btn_, !is_naver);
+        set_vis(cp_sub_lbl_, is_naver);
+        set_vis(cp_naver_hint_lbl_, is_naver);
+
         int cnt = static_cast<int>(cp_items_.size());
         if (cnt == 0) {
-            if (cp_hdr_lbl_) lv_label_set_text(cp_hdr_lbl_, "COUPANG");
+            if (cp_hdr_lbl_) {
+                lv_label_set_text(cp_hdr_lbl_, is_naver ? "NAVER" : "COUPANG");
+                lv_obj_set_style_text_color(cp_hdr_lbl_, lv_color_hex(is_naver ? 0x03C75A : 0x94A3B8), 0);
+            }
             if (cp_name_lbl_) {
                 lv_label_set_text(cp_name_lbl_,
-                                  cp_busy_.load() ? "상품 불러오는 중..." : "\"쿠팡에서 삼다수 검색해줘\"\n라고 말해봐!");
+                                  cp_busy_.load() ? "상품 불러오는 중..." : "\"쿠팡/네이버에서 검색해줘\"\n라고 말해봐!");
             }
             if (cp_price_lbl_) lv_label_set_text(cp_price_lbl_, "");
+            if (cp_sub_lbl_) lv_label_set_text(cp_sub_lbl_, "");
             if (cp_qty_lbl_) lv_label_set_text(cp_qty_lbl_, "1개");
             if (cp_thumb_img_) lv_obj_add_flag(cp_thumb_img_, LV_OBJ_FLAG_HIDDEN);
             if (cp_toast_lbl_) {
@@ -977,11 +1095,12 @@ private:
         const auto& it = cp_items_[cp_slot_];
 
         if (cp_hdr_lbl_) {
-            lv_label_set_text_fmt(cp_hdr_lbl_, "%d / %d", cp_slot_ + 1, cnt);
+            lv_label_set_text_fmt(cp_hdr_lbl_, "%s %d / %d", is_naver ? "NAVER" : "COUPANG", cp_slot_ + 1, cnt);
+            lv_obj_set_style_text_color(cp_hdr_lbl_, lv_color_hex(is_naver ? 0x03C75A : 0x94A3B8), 0);
         }
         if (cp_thumb_card_) {
-            lv_obj_set_style_border_color(cp_thumb_card_,
-                                          lv_color_hex(it.rocket ? 0x38BDF8 : 0x475569), 0);
+            uint32_t brd = is_naver ? 0x03C75A : (it.rocket ? 0x38BDF8 : 0x475569);
+            lv_obj_set_style_border_color(cp_thumb_card_, lv_color_hex(brd), 0);
         }
         if (cp_thumb_img_) {
             if (cp_slot_ < kCpMaxThumbs && cp_thumb_ready_[cp_slot_] && cp_thumb_buf_[cp_slot_]) {
@@ -994,8 +1113,11 @@ private:
         }
         if (cp_name_lbl_) lv_label_set_text(cp_name_lbl_, it.name.c_str());
         if (cp_price_lbl_) {
-            if (it.rocket) lv_label_set_text_fmt(cp_price_lbl_, "%s · 로켓", it.price.c_str());
+            if (!is_naver && it.rocket) lv_label_set_text_fmt(cp_price_lbl_, "%s · 로켓", it.price.c_str());
             else lv_label_set_text(cp_price_lbl_, it.price.c_str());
+        }
+        if (cp_sub_lbl_ && is_naver) {
+            lv_label_set_text(cp_sub_lbl_, it.sub.empty() ? "네이버 쇼핑" : it.sub.c_str());
         }
         if (cp_qty_lbl_) lv_label_set_text_fmt(cp_qty_lbl_, "%d개", cp_qty_);
         if (cp_toast_lbl_) {
@@ -1021,6 +1143,7 @@ private:
         std::vector<CpCartItem> parsed_cart;
         std::string cart_total = "0원";
         int cart_checked = 0;
+        std::string source = "coupang";
         std::string mode;
         std::string msg;
 
@@ -1035,6 +1158,8 @@ private:
                     cJSON* v = cJSON_GetObjectItem(obj, k);
                     return cJSON_IsNumber(v) ? v->valueint : def_v;
                 };
+                std::string s = gstr(root, "source");
+                if (!s.empty()) source = s;
                 mode = gstr(root, "mode");
                 msg = gstr(root, "message");
                 cart_total = gstr(root, "cart_total");
@@ -1049,6 +1174,7 @@ private:
                         CpProduct p;
                         p.name = gstr(it, "name");
                         p.price = gstr(it, "price");
+                        p.sub = gstr(it, "sub");
                         cJSON* rk = cJSON_GetObjectItem(it, "rocket");
                         p.rocket = cJSON_IsTrue(rk);
                         parsed_items.push_back(std::move(p));
@@ -1076,8 +1202,9 @@ private:
         int thumb_cnt = static_cast<int>(parsed_items.size());
 
         // Immediately update UI text (<30ms!)
-        Application::GetInstance().Schedule([self, parsed_items, parsed_cart, cart_total, cart_checked, enter_cart, preserve_page, msg, load_thumbs]() {
+        Application::GetInstance().Schedule([self, source, parsed_items, parsed_cart, cart_total, cart_checked, enter_cart, preserve_page, msg, load_thumbs]() {
             DisplayLockGuard lock(self);
+            self->cp_source_ = source;
             if (!parsed_items.empty() || !preserve_page) {
                 self->cp_items_ = parsed_items;
             }
@@ -2074,6 +2201,67 @@ private:
     }
 
     void UpdateScheduleUI() {
+        if (memo_box_ && sched_box_) {
+            if (sched_subpage_ == 0) {
+                lv_obj_remove_flag(memo_box_, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_add_flag(sched_box_, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(memo_box_, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_remove_flag(sched_box_, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+
+        // Subpage 0: Memo Pad (2 spacious cards/page)
+        int total = static_cast<int>(memos_.size());
+        int pages = std::max(1, (total + kMemoPerPage - 1) / kMemoPerPage);
+        if (memo_page_ >= pages) memo_page_ = pages - 1;
+        if (memo_page_ < 0) memo_page_ = 0;
+
+        if (memo_hdr_lbl_) {
+            lv_label_set_text_fmt(memo_hdr_lbl_, "메모장 (%d) · ● ○", total);
+        }
+        if (memo_page_lbl_) {
+            lv_label_set_text_fmt(memo_page_lbl_, "%d / %d · 좌우 스와이프", memo_page_ + 1, pages);
+        }
+        for (int i = 0; i < kMemoPerPage; ++i) {
+            if (!memo_row_boxes_[i]) continue;
+            int idx = memo_page_ * kMemoPerPage + i;
+            if (idx < total) {
+                const auto& m = memos_[idx];
+                bool has_when = !m.when.empty();
+                lv_obj_set_style_border_color(memo_row_boxes_[i],
+                                              lv_color_hex(has_when ? 0x38BDF8 : 0x4338CA), 0);
+                if (memo_row_when_[i]) {
+                    lv_label_set_text(memo_row_when_[i], has_when ? m.when.c_str() : "기억 메모");
+                    lv_obj_set_style_text_color(memo_row_when_[i],
+                                                lv_color_hex(has_when ? 0x38BDF8 : 0x94A3B8), 0);
+                }
+                if (memo_row_text_[i]) lv_label_set_text(memo_row_text_[i], m.text.c_str());
+                if (memo_row_del_[i] && memo_row_del_lbl_[i]) {
+                    lv_obj_remove_flag(memo_row_del_[i], LV_OBJ_FLAG_HIDDEN);
+                    bool confirm = (memo_del_confirm_idx_ == idx);
+                    lv_label_set_text(memo_row_del_lbl_[i], confirm ? "확인?" : "삭제");
+                    lv_obj_set_style_bg_color(memo_row_del_[i],
+                                              lv_color_hex(confirm ? 0xDC2626 : 0x45121B), 0);
+                    lv_obj_set_style_border_color(memo_row_del_[i],
+                                                  lv_color_hex(confirm ? 0xFCA5A5 : 0xF87171), 0);
+                }
+                lv_obj_remove_flag(memo_row_boxes_[i], LV_OBJ_FLAG_HIDDEN);
+            } else if (i == 0 && total == 0) {
+                lv_obj_set_style_border_color(memo_row_boxes_[i], lv_color_hex(0x334155), 0);
+                if (memo_row_when_[i]) {
+                    lv_label_set_text(memo_row_when_[i], "비어 있음");
+                    lv_obj_set_style_text_color(memo_row_when_[i], lv_color_hex(0x94A3B8), 0);
+                }
+                if (memo_row_text_[i]) lv_label_set_text(memo_row_text_[i], "\"기억해둬\"라고 말해봐!");
+                if (memo_row_del_[i]) lv_obj_add_flag(memo_row_del_[i], LV_OBJ_FLAG_HIDDEN);
+                lv_obj_remove_flag(memo_row_boxes_[i], LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(memo_row_boxes_[i], LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+
+        // Subpage 1: Schedule & Alarms
         if (schedule_date_lbl_) {
             time_t now = time(nullptr);
             struct tm tm_now;
@@ -2815,14 +3003,14 @@ private:
         };
         static const AppTile kTiles[9] = {
             {"날씨",   0x0C3559, 0x38BDF8, kAppWeather},
-            {"일정",   0x282159, 0x818CF8, kAppSchedule},
+            {"메모",   0x282159, 0x818CF8, kAppSchedule},
             {"알람",   0x591C2B, 0xFB7185, kAppAlarm},
             {"타이머", 0x0D4542, 0x2DD4BF, kAppTimer},
             {"계산기", 0x52360D, 0xFBBF24, kAppCalc},
             {"수평계", 0x0B3D4F, 0x5CE1FF, kAppCrosshair},
             {"피젯",   0x3A1D5C, 0xC084FC, kAppFidget},
             {"톡톡",   0x591C43, 0xF472B6, -1},
-            {"쿠팡",   0x0E3A5C, 0x60A5FA, -2},
+            {"쇼핑",   0x0E3A5C, 0x60A5FA, -2},
         };
 
         for (int i = 0; i < 9; ++i) {
@@ -3192,19 +3380,117 @@ private:
         lv_obj_set_style_text_color(weather_wk_dots_lbl_, lv_color_hex(0x64748B), 0);
         lv_obj_align(weather_wk_dots_lbl_, LV_ALIGN_BOTTOM_MID, 0, -24);
 
-        // ---- 2. Schedule (includes voice alarms/reminders) ----
+        // ---- 2. Memo Pad & Schedule (0ms 2-Tab: Memo Pad <-> Schedule & Alarms) ----
         app_schedule_view_ = make_view(0x0D0A24);
-        lv_obj_t* shdr = lv_label_create(app_schedule_view_);
-        lv_label_set_text(shdr, "일정 · 알림");
+
+        // Subpage 0: Memo Pad (2 spacious cards per page, zero overlap + 2-tap delete)
+        memo_box_ = lv_obj_create(app_schedule_view_);
+        MakeFullscreenPanel(memo_box_, 0x0D0A24);
+
+        memo_hdr_lbl_ = lv_label_create(memo_box_);
+        lv_label_set_text(memo_hdr_lbl_, "메모장 (0) · ● ○");
+        lv_obj_set_style_text_color(memo_hdr_lbl_, lv_color_hex(0xFBBF24), 0);
+        lv_obj_align(memo_hdr_lbl_, LV_ALIGN_TOP_MID, 0, 22);
+
+        for (int i = 0; i < kMemoPerPage; ++i) {
+            lv_obj_t* card = lv_obj_create(memo_box_);
+            lv_obj_set_size(card, 344, 112);
+            lv_obj_set_style_radius(card, 18, 0);
+            lv_obj_set_style_bg_color(card, lv_color_hex(0x181538), 0);
+            lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(card, 2, 0);
+            lv_obj_set_style_border_color(card, lv_color_hex(0x4338CA), 0);
+            lv_obj_set_style_pad_all(card, 10, 0);
+            lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_add_flag(card, LV_OBJ_FLAG_GESTURE_BUBBLE);
+            lv_obj_align(card, LV_ALIGN_TOP_MID, 0, 68 + i * 122);
+            memo_row_boxes_[i] = card;
+
+            lv_obj_t* wl = lv_label_create(card);
+            lv_obj_set_width(wl, 232);
+            lv_label_set_long_mode(wl, LV_LABEL_LONG_DOT);
+            lv_obj_set_style_text_color(wl, lv_color_hex(0x38BDF8), 0);
+            lv_obj_align(wl, LV_ALIGN_TOP_LEFT, 2, 0);
+            memo_row_when_[i] = wl;
+
+            lv_obj_t* dbtn = CreatePillBtn(card, "삭제", 76, 36, 0x45121B, 0xF87171, [](lv_event_t* e) {
+                auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+                if (esp_timer_get_time() - self->last_gesture_us_ < 220000) return;
+                int slot = static_cast<int>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(lv_event_get_target_obj(e))));
+                int abs_idx = self->memo_page_ * kMemoPerPage + slot;
+                if (abs_idx < 0 || abs_idx >= static_cast<int>(self->memos_.size())) return;
+                if (self->memo_del_confirm_idx_ != abs_idx) {
+                    self->memo_del_confirm_idx_ = abs_idx;
+                    PlaySfxAsync(kSfxDialTickView());
+                    self->UpdateScheduleUI();
+                } else {
+                    std::string mid = self->memos_[abs_idx].id;
+                    self->memo_del_confirm_idx_ = -1;
+                    PlaySfxAsync(kSfxClickOffView());
+                    self->RequestMemoDelete(mid);
+                }
+            }, this, &memo_row_del_lbl_[i]);
+            lv_obj_set_user_data(dbtn, reinterpret_cast<void*>(static_cast<intptr_t>(i)));
+            lv_obj_align(dbtn, LV_ALIGN_TOP_RIGHT, 0, -2);
+            memo_row_del_[i] = dbtn;
+
+            lv_obj_t* tl = lv_label_create(card);
+            lv_obj_set_width(tl, 318);
+            lv_obj_set_style_max_height(tl, 50, 0);
+            lv_label_set_long_mode(tl, LV_LABEL_LONG_DOT);
+            lv_obj_set_style_text_color(tl, lv_color_hex(0xFFFFFF), 0);
+            lv_obj_align(tl, LV_ALIGN_BOTTOM_LEFT, 2, 0);
+            memo_row_text_[i] = tl;
+        }
+
+        lv_obj_t* mp_prev = CreatePillBtn(memo_box_, "<", 56, 44, 0x1E293B, 0x475569, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            int pages = std::max(1, (static_cast<int>(self->memos_.size()) + kMemoPerPage - 1) / kMemoPerPage);
+            self->memo_page_ = (self->memo_page_ - 1 + pages) % pages;
+            self->memo_del_confirm_idx_ = -1;
+            PlaySfxAsync(kSfxDialTickView());
+            self->UpdateScheduleUI();
+        }, this);
+        lv_obj_align(mp_prev, LV_ALIGN_TOP_MID, -114, 326);
+
+        lv_obj_t* to_sched = CreatePillBtn(memo_box_, "일정 보기", 148, 44, 0x4F46E5, 0xA5B4FC, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            self->sched_subpage_ = 1;
+            PlaySfxAsync(kSfxDialTickView());
+            self->UpdateScheduleUI();
+        }, this);
+        lv_obj_align(to_sched, LV_ALIGN_TOP_MID, 0, 326);
+
+        lv_obj_t* mp_next = CreatePillBtn(memo_box_, ">", 56, 44, 0x1E293B, 0x475569, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            int pages = std::max(1, (static_cast<int>(self->memos_.size()) + kMemoPerPage - 1) / kMemoPerPage);
+            self->memo_page_ = (self->memo_page_ + 1) % pages;
+            self->memo_del_confirm_idx_ = -1;
+            PlaySfxAsync(kSfxDialTickView());
+            self->UpdateScheduleUI();
+        }, this);
+        lv_obj_align(mp_next, LV_ALIGN_TOP_MID, 114, 326);
+
+        memo_page_lbl_ = lv_label_create(memo_box_);
+        lv_obj_set_style_text_color(memo_page_lbl_, lv_color_hex(0x64748B), 0);
+        lv_obj_align(memo_page_lbl_, LV_ALIGN_BOTTOM_MID, 0, -22);
+
+        // Subpage 1: Schedule & Alarms
+        sched_box_ = lv_obj_create(app_schedule_view_);
+        MakeFullscreenPanel(sched_box_, 0x0D0A24);
+        lv_obj_add_flag(sched_box_, LV_OBJ_FLAG_HIDDEN);
+
+        lv_obj_t* shdr = lv_label_create(sched_box_);
+        lv_label_set_text(shdr, "일정 · 알림 · ○ ●");
         lv_obj_set_style_text_color(shdr, lv_color_hex(0xC4B5FD), 0);
-        lv_obj_align(shdr, LV_ALIGN_TOP_MID, 0, 38);
+        lv_obj_align(shdr, LV_ALIGN_TOP_MID, 0, 34);
 
-        schedule_date_lbl_ = lv_label_create(app_schedule_view_);
+        schedule_date_lbl_ = lv_label_create(sched_box_);
         lv_obj_set_style_text_color(schedule_date_lbl_, lv_color_hex(0x94A3B8), 0);
-        lv_obj_align(schedule_date_lbl_, LV_ALIGN_TOP_MID, 0, 78);
+        lv_obj_align(schedule_date_lbl_, LV_ALIGN_TOP_MID, 0, 74);
 
-        lv_obj_t* scard = lv_obj_create(app_schedule_view_);
-        lv_obj_set_size(scard, 340, 198);
+        lv_obj_t* scard = lv_obj_create(sched_box_);
+        lv_obj_set_size(scard, 340, 194);
         lv_obj_set_style_radius(scard, 22, 0);
         lv_obj_set_style_bg_color(scard, lv_color_hex(0x181538), 0);
         lv_obj_set_style_border_width(scard, 2, 0);
@@ -3218,10 +3504,18 @@ private:
         lv_obj_set_style_text_color(schedule_body_lbl_, lv_color_hex(0xFFFFFF), 0);
         lv_obj_center(schedule_body_lbl_);
 
-        lv_obj_t* sref = CreatePillBtn(app_schedule_view_, "새로고침", 150, 48, 0x4F46E5, 0xA5B4FC, [](lv_event_t* e) {
+        lv_obj_t* to_memo = CreatePillBtn(sched_box_, "메모장", 128, 46, 0x52360D, 0xFBBF24, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            self->sched_subpage_ = 0;
+            PlaySfxAsync(kSfxDialTickView());
+            self->UpdateScheduleUI();
+        }, this);
+        lv_obj_align(to_memo, LV_ALIGN_BOTTOM_MID, -72, -46);
+
+        lv_obj_t* sref = CreatePillBtn(sched_box_, "새로고침", 132, 46, 0x4F46E5, 0xA5B4FC, [](lv_event_t* e) {
             static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->RequestInfoRefresh();
         }, this);
-        lv_obj_align(sref, LV_ALIGN_BOTTOM_MID, 0, -48);
+        lv_obj_align(sref, LV_ALIGN_BOTTOM_MID, 72, -46);
 
         // ---- 3. Alarm ----
         app_alarm_view_ = make_view(0x140812);
@@ -3788,7 +4082,21 @@ private:
         lv_obj_set_style_text_color(cp_price_lbl_, lv_color_hex(0xFBBF24), 0);
         lv_obj_align(cp_price_lbl_, LV_ALIGN_TOP_MID, 0, 282);
 
-        lv_obj_t* q_dn = CreatePillBtn(cp_browse_box_, "-", 54, 38, 0x1E293B, 0x475569, [](lv_event_t* e) {
+        cp_sub_lbl_ = lv_label_create(cp_browse_box_);
+        lv_obj_set_width(cp_sub_lbl_, 320);
+        lv_label_set_long_mode(cp_sub_lbl_, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_align(cp_sub_lbl_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_color(cp_sub_lbl_, lv_color_hex(0x86EFAC), 0);
+        lv_obj_align(cp_sub_lbl_, LV_ALIGN_TOP_MID, 0, 326);
+        lv_obj_add_flag(cp_sub_lbl_, LV_OBJ_FLAG_HIDDEN);
+
+        cp_naver_hint_lbl_ = lv_label_create(cp_browse_box_);
+        lv_label_set_text(cp_naver_hint_lbl_, "좌우 스와이프 · 상품 비교");
+        lv_obj_set_style_text_color(cp_naver_hint_lbl_, lv_color_hex(0x64748B), 0);
+        lv_obj_align(cp_naver_hint_lbl_, LV_ALIGN_TOP_MID, 0, 376);
+        lv_obj_add_flag(cp_naver_hint_lbl_, LV_OBJ_FLAG_HIDDEN);
+
+        cp_q_dn_btn_ = CreatePillBtn(cp_browse_box_, "-", 54, 38, 0x1E293B, 0x475569, [](lv_event_t* e) {
             auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
             if (self->cp_qty_ > 1) {
                 self->cp_qty_--;
@@ -3796,14 +4104,14 @@ private:
                 self->UpdateCoupangUI();
             }
         }, this);
-        lv_obj_align(q_dn, LV_ALIGN_TOP_MID, -74, 318);
+        lv_obj_align(cp_q_dn_btn_, LV_ALIGN_TOP_MID, -74, 318);
 
         cp_qty_lbl_ = lv_label_create(cp_browse_box_);
         lv_label_set_text(cp_qty_lbl_, "1개");
         lv_obj_set_style_text_color(cp_qty_lbl_, lv_color_hex(0x7DD3FC), 0);
         lv_obj_align(cp_qty_lbl_, LV_ALIGN_TOP_MID, 0, 322);
 
-        lv_obj_t* q_up = CreatePillBtn(cp_browse_box_, "+", 54, 38, 0x1E293B, 0x475569, [](lv_event_t* e) {
+        cp_q_up_btn_ = CreatePillBtn(cp_browse_box_, "+", 54, 38, 0x1E293B, 0x475569, [](lv_event_t* e) {
             auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
             if (self->cp_qty_ < 20) {
                 self->cp_qty_++;
@@ -3811,19 +4119,19 @@ private:
                 self->UpdateCoupangUI();
             }
         }, this);
-        lv_obj_align(q_up, LV_ALIGN_TOP_MID, 74, 318);
+        lv_obj_align(cp_q_up_btn_, LV_ALIGN_TOP_MID, 74, 318);
 
         // Clean 2-button bottom bar: [장바구니]  [담기]
-        lv_obj_t* cart_btn = CreatePillBtn(cp_browse_box_, "장바구니", 122, 46, 0x064E3B, 0x34D399, [](lv_event_t* e) {
+        cp_cart_btn_ = CreatePillBtn(cp_browse_box_, "장바구니", 122, 46, 0x064E3B, 0x34D399, [](lv_event_t* e) {
             PlaySfxAsync(kSfxClickOnView());
             static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->RequestCoupangState(true);
         }, this);
-        lv_obj_align(cart_btn, LV_ALIGN_TOP_MID, -68, 368);
+        lv_obj_align(cp_cart_btn_, LV_ALIGN_TOP_MID, -68, 368);
 
-        lv_obj_t* add_btn = CreatePillBtn(cp_browse_box_, "담기", 122, 46, 0x0284C7, 0x7DD3FC, [](lv_event_t* e) {
+        cp_add_btn_ = CreatePillBtn(cp_browse_box_, "담기", 122, 46, 0x0284C7, 0x7DD3FC, [](lv_event_t* e) {
             static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->RequestCoupangAddCurrent();
         }, this);
-        lv_obj_align(add_btn, LV_ALIGN_TOP_MID, 68, 368);
+        lv_obj_align(cp_add_btn_, LV_ALIGN_TOP_MID, 68, 368);
 
         cp_toast_lbl_ = lv_label_create(cp_browse_box_);
         lv_obj_set_style_bg_color(cp_toast_lbl_, lv_color_hex(0x064E3B), 0);
@@ -4375,6 +4683,26 @@ private:
                     PlaySfxAsync(kSfxDialTickView());
                     self->UpdateWeatherUI();
                 }
+            } else if (self->active_app_ == kAppSchedule) {
+                // Inside Memo Pad & Schedule: 0ms Left/Right swipe switches Memo pages <-> Schedule!
+                if (dir == LV_DIR_LEFT || dir == LV_DIR_RIGHT) {
+                    lv_indev_wait_release(indev);
+                    self->memo_del_confirm_idx_ = -1;
+                    if (self->sched_subpage_ == 1) {
+                        self->sched_subpage_ = 0;
+                    } else {
+                        int pages = std::max(1, (static_cast<int>(self->memos_.size()) + kMemoPerPage - 1) / kMemoPerPage);
+                        if (dir == LV_DIR_LEFT) {
+                            if (self->memo_page_ + 1 < pages) self->memo_page_++;
+                            else self->sched_subpage_ = 1;
+                        } else {
+                            if (self->memo_page_ > 0) self->memo_page_--;
+                            else self->sched_subpage_ = 1;
+                        }
+                    }
+                    PlaySfxAsync(kSfxDialTickView());
+                    self->UpdateScheduleUI();
+                }
             } else if (self->active_app_ == kAppSettings) {
                 // Inside Settings: 0ms Left/Right swipe cycles Main <-> Sleep Timers <-> Battery Graph!
                 if (dir == LV_DIR_LEFT) {
@@ -4508,7 +4836,23 @@ public:
             return "주간 날씨 화면을 열었습니다.";
         }
         if (name == "weather") return ShowPageByVoice(1);
-        if (name == "schedule") return ShowPageByVoice(2);
+        if (name == "memo" || name == "memos" || name == "note") {
+            InfoSnapshot snap = FetchInfoSync(false);
+            DisplayLockGuard lock(this);
+            ApplyInfoSnapshot(snap);
+            sched_subpage_ = 0;
+            memo_page_ = 0;
+            OpenApp(kAppSchedule, false);
+            return "메모장 화면을 열었습니다.";
+        }
+        if (name == "schedule") {
+            InfoSnapshot snap = FetchInfoSync(false);
+            DisplayLockGuard lock(this);
+            ApplyInfoSnapshot(snap);
+            sched_subpage_ = 1;
+            OpenApp(kAppSchedule, false);
+            return schedule_text_;
+        }
         if (name == "timer") return ShowPageByVoice(3);
         if (name == "home") return ShowPageByVoice(0);
         if (name == "clock") {
@@ -4567,10 +4911,10 @@ public:
             OpenApp(kAppWifi, true);
             return "Wi-Fi 및 OTA 설정 화면을 열었습니다.";
         }
-        if (name == "coupang") {
+        if (name == "coupang" || name == "naver" || name == "naver_shopping" || name == "shopping") {
             DisplayLockGuard lock(this);
             OpenApp(kAppCoupang, true);
-            return "쿠팡 화면을 열었습니다.";
+            return (name == "naver" || name == "naver_shopping") ? "네이버 쇼핑 화면을 열었습니다." : "쇼핑 화면을 열었습니다.";
         }
 
         // Fallback: PC rendered card (e.g. coupang product images)
@@ -4913,7 +5257,7 @@ private:
             });
 
         mcp_server.AddTool("self.ui.show_card",
-            "Display a native app or PC card on the device (fidget, clock, apps, weather, weather_week, schedule, alarm, timer, calc, crosshair, gravity, poke, settings, sleep, battery, wifi, coupang).",
+            "Display a native app or PC card on the device (fidget, clock, apps, weather, weather_week, memo, schedule, alarm, timer, calc, crosshair, gravity, poke, settings, sleep, battery, wifi, coupang, naver).",
             PropertyList({Property("name", kPropertyTypeString)}),
             [this](const PropertyList& properties) {
                 return display_->ShowCardByVoice(properties["name"].value<std::string>());
