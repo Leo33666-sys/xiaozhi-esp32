@@ -13,6 +13,7 @@
 #include "axp2101.h"
 #include "i2c_device.h"
 #include "qmi8658_imu.h"
+#include "robot_sfx.h"
 
 #include <esp_log.h>
 #include <esp_lcd_panel_vendor.h>
@@ -118,14 +119,8 @@ private:
     NativeApp active_app_ = kAppNone;
     int64_t last_gesture_us_ = 0;
 
-    // ===== Home Native Petting / Shake Reaction =====
+    // ===== Home Native Petting / Shake Reaction (Face + Cute SFX only, no combo/bubble clutter) =====
     lv_obj_t* home_touch_layer_ = nullptr;
-    lv_obj_t* poke_combo_pill_ = nullptr;
-    lv_obj_t* poke_combo_lbl_ = nullptr;
-    lv_obj_t* poke_bubble_ = nullptr;
-    lv_obj_t* poke_bubble_lbl_ = nullptr;
-    int poke_combo_ = 0;
-    int poke_total_ = 0;
     int64_t last_poke_us_ = 0;
     int64_t last_shake_us_ = 0;
     bool poke_active_ = false;
@@ -561,51 +556,22 @@ private:
         }
     }
 
-    // ===== Home Native 0ms Petting & Shake =====
-    void TriggerNativeReaction(const char* emotion, const char* msg, uint32_t accent_hex, bool count_combo) {
-        int64_t now = esp_timer_get_time();
-        if (count_combo) {
-            if (now - last_poke_us_ > 8000000LL) {
-                poke_combo_ = 1;
-            } else {
-                poke_combo_++;
-            }
-            poke_total_++;
-        }
-        last_poke_us_ = now;
+    // ===== Home Native 0ms Petting & Shake (Face + Cute Robot SFX) =====
+    void TriggerNativeReaction(const char* emotion, std::string_view sfx) {
+        last_poke_us_ = esp_timer_get_time();
         poke_active_ = true;
 
         std::string emo_name = emotion ? emotion : "neutral";
-        if (count_combo && poke_combo_ > 0 && (poke_combo_ % 10) == 0) {
-            emo_name = "laughing";
-            accent_hex = 0xFACC15;
-            char fbuf[64];
-            snprintf(fbuf, sizeof(fbuf), "%d콤보! 나 꽤 좋아하나 봐?", poke_combo_);
-            if (poke_bubble_lbl_) lv_label_set_text(poke_bubble_lbl_, fbuf);
-        } else {
-            if (poke_bubble_lbl_) lv_label_set_text(poke_bubble_lbl_, msg);
-        }
-        Application::GetInstance().Schedule([this, emo_name]() {
+        Application::GetInstance().Schedule([this, emo_name, sfx]() {
             SetEmotion(emo_name.c_str());
+            if (!sfx.empty()) {
+                Application::GetInstance().PlaySound(sfx);
+            }
         });
-
-        if (poke_bubble_) {
-            lv_obj_set_style_border_color(poke_bubble_, lv_color_hex(accent_hex), 0);
-            lv_obj_remove_flag(poke_bubble_, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_move_foreground(poke_bubble_);
-        }
-        if (poke_combo_pill_ && poke_combo_lbl_ && count_combo) {
-            lv_label_set_text_fmt(poke_combo_lbl_, "콤보 %d  (총 %d)", poke_combo_, poke_total_);
-            lv_obj_set_style_border_color(poke_combo_pill_, lv_color_hex(accent_hex), 0);
-            lv_obj_remove_flag(poke_combo_pill_, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_move_foreground(poke_combo_pill_);
-        }
     }
 
     void ClearNativePokeOverlay() {
         poke_active_ = false;
-        if (poke_bubble_) lv_obj_add_flag(poke_bubble_, LV_OBJ_FLAG_HIDDEN);
-        if (poke_combo_pill_) lv_obj_add_flag(poke_combo_pill_, LV_OBJ_FLAG_HIDDEN);
         if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
             Application::GetInstance().Schedule([this]() {
                 if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
@@ -630,33 +596,13 @@ private:
 
         int pick = static_cast<int>((esp_timer_get_time() / 137) % 3);
         if (pt.y < 175) {
-            static const char* kMsgs[3] = {
-                "머리 만지지 마... 근데 좋네",
-                "흥, 좋아서 가만있는 거 아니야",
-                "조금만 더 쓰다듬는 건 봐줄게",
-            };
-            self->TriggerNativeReaction(pick == 2 ? "relaxed" : "happy", kMsgs[pick], 0xFFD166, true);
+            self->TriggerNativeReaction(pick == 2 ? "relaxed" : (pick == 1 ? "laughing" : "happy"), kSfxPatView());
         } else if (pt.y > 315) {
-            static const char* kMsgs[3] = {
-                "거기 턱은... 반칙이잖아",
-                "어? 거기 딱 좋... 아, 아니야!",
-                "제법이네? 9점 줄게",
-            };
-            self->TriggerNativeReaction(pick == 0 ? "loving" : "relaxed", kMsgs[pick], 0x4ADE80, true);
+            self->TriggerNativeReaction(pick == 0 ? "loving" : "relaxed", kSfxPatView());
         } else if (pt.x < 170 || pt.x > 296) {
-            static const char* kMsgs[3] = {
-                "볼 찌르지 마! 간지럽단 말이야",
-                "흥, 자꾸 찌르면 진짜 삐진다?",
-                "볼 빨개진 거 아니거든?!",
-            };
-            self->TriggerNativeReaction(pick == 1 ? "angry" : "embarrassed", kMsgs[pick], 0xFF6B9D, true);
+            self->TriggerNativeReaction(pick == 1 ? "angry" : "embarrassed", kSfxCheekView());
         } else {
-            static const char* kMsgs[3] = {
-                "깜짝이야! 코는 왜 눌러!",
-                "뿡! 나 버튼 아니거든?!",
-                "흥, 일부러 놀란 척 해준 거야",
-            };
-            self->TriggerNativeReaction(pick == 2 ? "winking" : "surprised", kMsgs[pick], 0xA78BFA, true);
+            self->TriggerNativeReaction(pick == 2 ? "winking" : "surprised", kSfxNoseView());
         }
     }
 
@@ -1121,8 +1067,8 @@ private:
             UpdateClockUI();
         }
 
-        // Auto-hide home poke overlay after 4.5s
-        if (poke_active_ && (esp_timer_get_time() - last_poke_us_ > 4500000LL)) {
+        // Return to neutral face 3.5s after petting/shaking
+        if (poke_active_ && (esp_timer_get_time() - last_poke_us_ > 3500000LL)) {
             ClearNativePokeOverlay();
         }
 
@@ -1230,23 +1176,15 @@ private:
             return;
         }
 
-        // Home Companion Shake Reaction
+        // Home Companion Shake Reaction (cute dizzy chirp + surprised/angry face)
         if (active_app_ == kAppNone && top_page_ == kPageHome && !IsQuickOpen() && !IsCardOpen()) {
             float mag = std::sqrt(ax * ax + ay * ay + az * az);
             int64_t now = esp_timer_get_time();
-            if (mag > 2.15f && (now - last_shake_us_ > 3500000LL) &&
+            if (mag > 2.15f && (now - last_shake_us_ > 2800000LL) &&
                 Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
                 last_shake_us_ = now;
                 int pick = static_cast<int>((now / 97) % 3);
-                static const char* kShakeMsgs[3] = {
-                    "야! 흔들지 마! 어지럽단 말이야",
-                    "으아악! 지진이야?! 그만 흔들어!",
-                    "흥! 나 장난감 아니거든?!",
-                };
-                TriggerNativeReaction(pick == 2 ? "angry" : "shocked", kShakeMsgs[pick], 0xFF6B6B, false);
-                Application::GetInstance().Schedule([]() {
-                    Application::GetInstance().PlaySound(Lang::Sounds::OGG_VIBRATION);
-                });
+                TriggerNativeReaction(pick == 2 ? "angry" : "shocked", kSfxShakeView());
             }
         }
     }
@@ -1260,44 +1198,6 @@ private:
         lv_obj_add_flag(home_touch_layer_, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_flag(home_touch_layer_, LV_OBJ_FLAG_GESTURE_BUBBLE);
         lv_obj_add_event_cb(home_touch_layer_, HomeTouchCb, LV_EVENT_SHORT_CLICKED, this);
-
-        poke_combo_pill_ = lv_obj_create(screen);
-        lv_obj_set_size(poke_combo_pill_, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-        lv_obj_set_style_radius(poke_combo_pill_, 999, 0);
-        lv_obj_set_style_bg_color(poke_combo_pill_, lv_color_hex(0x0F172A), 0);
-        lv_obj_set_style_bg_opa(poke_combo_pill_, LV_OPA_90, 0);
-        lv_obj_set_style_border_width(poke_combo_pill_, 2, 0);
-        lv_obj_set_style_border_color(poke_combo_pill_, lv_color_hex(0x5CE1FF), 0);
-        lv_obj_set_style_pad_top(poke_combo_pill_, 5, 0);
-        lv_obj_set_style_pad_bottom(poke_combo_pill_, 5, 0);
-        lv_obj_set_style_pad_left(poke_combo_pill_, 16, 0);
-        lv_obj_set_style_pad_right(poke_combo_pill_, 16, 0);
-        lv_obj_align(poke_combo_pill_, LV_ALIGN_TOP_MID, 0, 56);
-        lv_obj_add_flag(poke_combo_pill_, LV_OBJ_FLAG_HIDDEN);
-        poke_combo_lbl_ = lv_label_create(poke_combo_pill_);
-        lv_obj_set_style_text_color(poke_combo_lbl_, lv_color_hex(0xFFFFFF), 0);
-        lv_obj_center(poke_combo_lbl_);
-
-        poke_bubble_ = lv_obj_create(screen);
-        lv_obj_set_width(poke_bubble_, 320);
-        lv_obj_set_height(poke_bubble_, LV_SIZE_CONTENT);
-        lv_obj_set_style_radius(poke_bubble_, 22, 0);
-        lv_obj_set_style_bg_color(poke_bubble_, lv_color_hex(0x111827), 0);
-        lv_obj_set_style_bg_opa(poke_bubble_, LV_OPA_90, 0);
-        lv_obj_set_style_border_width(poke_bubble_, 2, 0);
-        lv_obj_set_style_border_color(poke_bubble_, lv_color_hex(0x5CE1FF), 0);
-        lv_obj_set_style_pad_top(poke_bubble_, 10, 0);
-        lv_obj_set_style_pad_bottom(poke_bubble_, 10, 0);
-        lv_obj_set_style_pad_left(poke_bubble_, 16, 0);
-        lv_obj_set_style_pad_right(poke_bubble_, 16, 0);
-        lv_obj_align(poke_bubble_, LV_ALIGN_BOTTOM_MID, 0, -48);
-        lv_obj_add_flag(poke_bubble_, LV_OBJ_FLAG_HIDDEN);
-        poke_bubble_lbl_ = lv_label_create(poke_bubble_);
-        lv_obj_set_width(poke_bubble_lbl_, 286);
-        lv_label_set_long_mode(poke_bubble_lbl_, LV_LABEL_LONG_WRAP);
-        lv_obj_set_style_text_align(poke_bubble_lbl_, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_style_text_color(poke_bubble_lbl_, lv_color_hex(0xFFFFFF), 0);
-        lv_obj_center(poke_bubble_lbl_);
     }
 
     void BuildClockPanel(lv_obj_t* screen) {
@@ -1471,7 +1371,7 @@ private:
                 int id = static_cast<int>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(lv_event_get_target_obj(e))));
                 if (id == -1) {
                     self->GoToTopPage(kPageHome);
-                    self->TriggerNativeReaction("winking", "흥, 심심하면 건드려 보든가!", 0x5CE1FF, false);
+                    self->TriggerNativeReaction("winking", kSfxNoseView());
                 } else {
                     self->OpenApp(static_cast<NativeApp>(id));
                 }
@@ -2104,7 +2004,7 @@ public:
             DisplayLockGuard lock(this);
             CloseQuickSettings();
             GoToTopPage(kPageHome);
-            TriggerNativeReaction("winking", "흥, 심심하면 건드려 보든가!", 0x5CE1FF, false);
+            TriggerNativeReaction("winking", kSfxNoseView());
             return "네이티브 톡톡 놀이를 시작했습니다.";
         }
         if (name == "weather") return ShowPageByVoice(1);
@@ -2175,7 +2075,7 @@ public:
             lv_obj_align(status_bar_, LV_ALIGN_TOP_MID, 0, 18);
         }
         if (emoji_box_ != nullptr) {
-            lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, -34);
+            lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, 0);
         }
 
         ApplyBubbleStyle();
@@ -2205,8 +2105,6 @@ public:
         DisplayLockGuard lock(this);
         if (poke_active_ && content != nullptr && content[0] != '\0') {
             poke_active_ = false;
-            if (poke_bubble_) lv_obj_add_flag(poke_bubble_, LV_OBJ_FLAG_HIDDEN);
-            if (poke_combo_pill_) lv_obj_add_flag(poke_combo_pill_, LV_OBJ_FLAG_HIDDEN);
         }
         if (bottom_bar_ != nullptr) {
             lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, -54);
