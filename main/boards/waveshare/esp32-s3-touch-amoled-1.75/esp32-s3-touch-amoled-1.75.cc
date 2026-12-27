@@ -194,12 +194,31 @@ private:
     lv_obj_t* app_wifi_view_ = nullptr;
     lv_obj_t* app_coupang_view_ = nullptr;
 
-    // Weather UI
+    // Weather UI (0ms Today <-> 7-Day Weekly Forecast)
+    struct WeatherDay {
+        std::string label;
+        std::string desc;
+        int tmin = 0;
+        int tmax = 0;
+        int pop = 0;
+    };
+    static constexpr int kWeatherWeekRows = 4;
+    int weather_subpage_ = 0;  // 0: Today, 1: Week days 1-4, 2: Week days 5-7
+    lv_obj_t* weather_today_box_ = nullptr;
+    lv_obj_t* weather_week_box_ = nullptr;
     lv_obj_t* weather_city_lbl_ = nullptr;
     lv_obj_t* weather_temp_lbl_ = nullptr;
     lv_obj_t* weather_desc_lbl_ = nullptr;
     lv_obj_t* weather_detail_lbl_ = nullptr;
     lv_obj_t* weather_time_lbl_ = nullptr;
+    lv_obj_t* weather_wk_hdr_lbl_ = nullptr;
+    lv_obj_t* weather_wk_row_boxes_[kWeatherWeekRows] = {nullptr};
+    lv_obj_t* weather_wk_day_lbls_[kWeatherWeekRows] = {nullptr};
+    lv_obj_t* weather_wk_desc_lbls_[kWeatherWeekRows] = {nullptr};
+    lv_obj_t* weather_wk_temp_lbls_[kWeatherWeekRows] = {nullptr};
+    lv_obj_t* weather_wk_nav_lbl_ = nullptr;
+    lv_obj_t* weather_wk_dots_lbl_ = nullptr;
+    std::vector<WeatherDay> weather_weekly_;
     std::string weather_text_ = "날씨 불러오는 중...";
     std::string weather_city_ = "광명시";
     std::string weather_temp_ = "--";
@@ -214,6 +233,7 @@ private:
     lv_obj_t* schedule_body_lbl_ = nullptr;
     std::string schedule_text_ = "일정 불러오는 중...";
     std::atomic<bool> fetching_{false};
+    std::atomic<bool> fetch_force_{false};
 
     // Alarm UI & State
     lv_obj_t* alarm_time_lbl_ = nullptr;
@@ -690,23 +710,26 @@ private:
         std::string tmax;
         std::string humidity;
         std::string time_str;
+        std::vector<WeatherDay> weekly;
         bool ok = false;
     };
 
-    static InfoSnapshot FetchInfoSync() {
+    static InfoSnapshot FetchInfoSync(bool force = false) {
         InfoSnapshot out;
+        std::string url = INFO_SERVER_URL;
+        if (force) url += "?force=1";
         std::string resp;
         esp_http_client_config_t cfg = {};
-        cfg.url = INFO_SERVER_URL;
-        cfg.timeout_ms = 3500;
+        cfg.url = url.c_str();
+        cfg.timeout_ms = 4500;
 
         esp_http_client_handle_t client = esp_http_client_init(&cfg);
         if (client != nullptr) {
             if (esp_http_client_open(client, 0) == ESP_OK) {
                 esp_http_client_fetch_headers(client);
-                char buf[256];
+                char buf[512];
                 int n = 0;
-                while ((n = esp_http_client_read(client, buf, sizeof(buf) - 1)) > 0 && resp.size() < 4096) {
+                while ((n = esp_http_client_read(client, buf, sizeof(buf) - 1)) > 0 && resp.size() < 8192) {
                     buf[n] = '\0';
                     resp.append(buf, n);
                 }
@@ -732,6 +755,28 @@ private:
         out.tmax = get_str("tmax");
         out.humidity = get_str("humidity");
         out.time_str = get_str("time_str");
+        cJSON* warr = cJSON_GetObjectItem(root, "weekly");
+        if (cJSON_IsArray(warr)) {
+            int wn = cJSON_GetArraySize(warr);
+            for (int i = 0; i < wn && i < 7; ++i) {
+                cJSON* item = cJSON_GetArrayItem(warr, i);
+                if (!cJSON_IsObject(item)) continue;
+                WeatherDay wd;
+                cJSON* jlbl = cJSON_GetObjectItem(item, "label");
+                cJSON* jday = cJSON_GetObjectItem(item, "day");
+                cJSON* jdesc = cJSON_GetObjectItem(item, "desc");
+                cJSON* jmin = cJSON_GetObjectItem(item, "tmin");
+                cJSON* jmax = cJSON_GetObjectItem(item, "tmax");
+                cJSON* jpop = cJSON_GetObjectItem(item, "pop");
+                if (cJSON_IsString(jlbl) && jlbl->valuestring) wd.label = jlbl->valuestring;
+                else if (cJSON_IsString(jday) && jday->valuestring) wd.label = jday->valuestring;
+                if (cJSON_IsString(jdesc) && jdesc->valuestring) wd.desc = jdesc->valuestring;
+                if (cJSON_IsNumber(jmin)) wd.tmin = jmin->valueint;
+                if (cJSON_IsNumber(jmax)) wd.tmax = jmax->valueint;
+                if (cJSON_IsNumber(jpop)) wd.pop = jpop->valueint;
+                out.weekly.push_back(std::move(wd));
+            }
+        }
         out.ok = !out.weather.empty() || !out.schedule.empty();
         cJSON_Delete(root);
         return out;
@@ -748,6 +793,7 @@ private:
             if (!s.tmax.empty()) weather_tmax_ = s.tmax;
             if (!s.humidity.empty()) weather_hum_ = s.humidity;
             if (!s.time_str.empty()) weather_updated_ = s.time_str;
+            if (!s.weekly.empty()) weather_weekly_ = s.weekly;
         } else {
             if (weather_text_ == "날씨 불러오는 중...") {
                 weather_desc_ = "PC 연결 확인";
@@ -764,7 +810,8 @@ private:
 
     static void FetchInfoTask(void* arg) {
         auto* self = static_cast<CustomLcdDisplay*>(arg);
-        InfoSnapshot snap = FetchInfoSync();
+        bool force = self->fetch_force_.exchange(false);
+        InfoSnapshot snap = FetchInfoSync(force);
         self->fetching_.store(false);
         Application::GetInstance().Schedule([self, snap]() {
             DisplayLockGuard lock(self);
@@ -773,7 +820,8 @@ private:
         vTaskDelete(nullptr);
     }
 
-    void RequestInfoRefresh() {
+    void RequestInfoRefresh(bool force = false) {
+        if (force) fetch_force_.store(true);
         bool expected = false;
         if (fetching_.compare_exchange_strong(expected, true)) {
             if (xTaskCreate(FetchInfoTask, "info_fetch", 4096, this, 2, nullptr) != pdPASS) {
@@ -1929,8 +1977,21 @@ private:
         }
     }
 
-    // ===== Weather & Schedule Update =====
+    // ===== Weather & Schedule Update (Today <-> 7-Day Weekly Forecast) =====
     void UpdateWeatherUI() {
+        if (weather_subpage_ < 0 || weather_subpage_ > 2) weather_subpage_ = 0;
+
+        if (weather_today_box_ && weather_week_box_) {
+            if (weather_subpage_ == 0) {
+                lv_obj_remove_flag(weather_today_box_, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_add_flag(weather_week_box_, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(weather_today_box_, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_remove_flag(weather_week_box_, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+
+        // Subpage 0: Today
         if (weather_city_lbl_) lv_label_set_text(weather_city_lbl_, weather_city_.c_str());
         if (weather_temp_lbl_) lv_label_set_text_fmt(weather_temp_lbl_, "%s°C", weather_temp_.c_str());
         if (weather_desc_lbl_) lv_label_set_text(weather_desc_lbl_, weather_desc_.c_str());
@@ -1938,7 +1999,57 @@ private:
             lv_label_set_text_fmt(weather_detail_lbl_, "최저 %s°  최고 %s°\n습도 %s%%",
                                   weather_tmin_.c_str(), weather_tmax_.c_str(), weather_hum_.c_str());
         }
-        if (weather_time_lbl_) lv_label_set_text_fmt(weather_time_lbl_, "%s 기준", weather_updated_.c_str());
+        if (weather_time_lbl_) {
+            lv_label_set_text_fmt(weather_time_lbl_, "%s · ● ○ ○", weather_updated_.c_str());
+        }
+
+        // Subpages 1 & 2: 7-Day Weekly Forecast (1: days 0..3, 2: days 4..6)
+        if (weather_wk_hdr_lbl_) {
+            lv_label_set_text_fmt(weather_wk_hdr_lbl_, "%s 주간", weather_city_.c_str());
+        }
+        if (weather_wk_nav_lbl_) {
+            lv_label_set_text(weather_wk_nav_lbl_, (weather_subpage_ == 1) ? "다음 3일" : "이전 4일");
+        }
+        if (weather_wk_dots_lbl_) {
+            lv_label_set_text(weather_wk_dots_lbl_, (weather_subpage_ == 1) ? "○ ● ○" : "○ ○ ●");
+        }
+
+        int start_idx = (weather_subpage_ == 2) ? 4 : 0;
+        int total = static_cast<int>(weather_weekly_.size());
+        for (int i = 0; i < kWeatherWeekRows; ++i) {
+            if (!weather_wk_row_boxes_[i]) continue;
+            int idx = start_idx + i;
+            if (idx < total) {
+                const auto& wd = weather_weekly_[idx];
+                if (weather_wk_day_lbls_[i]) {
+                    lv_label_set_text(weather_wk_day_lbls_[i], wd.label.c_str());
+                    lv_obj_set_style_text_color(weather_wk_day_lbls_[i],
+                                                lv_color_hex(idx == 0 ? 0x5CE1FF : 0x93C5FD), 0);
+                }
+                if (weather_wk_desc_lbls_[i]) {
+                    lv_label_set_text(weather_wk_desc_lbls_[i], wd.desc.c_str());
+                }
+                if (weather_wk_temp_lbls_[i]) {
+                    if (wd.pop >= 10) {
+                        lv_label_set_text_fmt(weather_wk_temp_lbls_[i], "%d/%d° %d%%",
+                                              wd.tmin, wd.tmax, wd.pop);
+                        lv_obj_set_style_text_color(weather_wk_temp_lbls_[i],
+                                                    lv_color_hex(wd.pop >= 50 ? 0x38BDF8 : 0xFBBF24), 0);
+                    } else {
+                        lv_label_set_text_fmt(weather_wk_temp_lbls_[i], "%d/%d°", wd.tmin, wd.tmax);
+                        lv_obj_set_style_text_color(weather_wk_temp_lbls_[i], lv_color_hex(0xFDE68A), 0);
+                    }
+                }
+                lv_obj_remove_flag(weather_wk_row_boxes_[i], LV_OBJ_FLAG_HIDDEN);
+            } else if (i == 0 && total == 0) {
+                if (weather_wk_day_lbls_[i]) lv_label_set_text(weather_wk_day_lbls_[i], "");
+                if (weather_wk_desc_lbls_[i]) lv_label_set_text(weather_wk_desc_lbls_[i], "주간 예보 불러오는 중");
+                if (weather_wk_temp_lbls_[i]) lv_label_set_text(weather_wk_temp_lbls_[i], "");
+                lv_obj_remove_flag(weather_wk_row_boxes_[i], LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(weather_wk_row_boxes_[i], LV_OBJ_FLAG_HIDDEN);
+            }
+        }
     }
 
     void UpdateScheduleUI() {
@@ -2794,41 +2905,114 @@ private:
             return v;
         };
 
-        // ---- 1. Weather ----
+        // ---- 1. Weather (0ms Swipe: Today <-> 7-Day Weekly Forecast) ----
         app_weather_view_ = make_view(0x061024);
-        weather_city_lbl_ = lv_label_create(app_weather_view_);
+
+        // Subpage 0: Today
+        weather_today_box_ = lv_obj_create(app_weather_view_);
+        MakeFullscreenPanel(weather_today_box_, 0x061024);
+
+        weather_city_lbl_ = lv_label_create(weather_today_box_);
         lv_obj_set_style_text_color(weather_city_lbl_, lv_color_hex(0x93C5FD), 0);
-        lv_obj_align(weather_city_lbl_, LV_ALIGN_TOP_MID, 0, 44);
+        lv_obj_align(weather_city_lbl_, LV_ALIGN_TOP_MID, 0, 38);
 
-        weather_temp_lbl_ = lv_label_create(app_weather_view_);
+        weather_temp_lbl_ = lv_label_create(weather_today_box_);
         lv_obj_set_style_text_color(weather_temp_lbl_, lv_color_hex(0xFFFFFF), 0);
-        lv_obj_align(weather_temp_lbl_, LV_ALIGN_TOP_MID, 0, 102);
+        lv_obj_align(weather_temp_lbl_, LV_ALIGN_TOP_MID, 0, 92);
 
-        weather_desc_lbl_ = lv_label_create(app_weather_view_);
+        weather_desc_lbl_ = lv_label_create(weather_today_box_);
         lv_obj_set_style_text_color(weather_desc_lbl_, lv_color_hex(0x5CE1FF), 0);
-        lv_obj_align(weather_desc_lbl_, LV_ALIGN_TOP_MID, 0, 158);
+        lv_obj_align(weather_desc_lbl_, LV_ALIGN_TOP_MID, 0, 146);
 
-        lv_obj_t* wcard = lv_obj_create(app_weather_view_);
-        lv_obj_set_size(wcard, 320, 102);
+        lv_obj_t* wcard = lv_obj_create(weather_today_box_);
+        lv_obj_set_size(wcard, 320, 98);
         lv_obj_set_style_radius(wcard, 22, 0);
         lv_obj_set_style_bg_color(wcard, lv_color_hex(0x112240), 0);
         lv_obj_set_style_border_width(wcard, 2, 0);
         lv_obj_set_style_border_color(wcard, lv_color_hex(0x1E3A5F), 0);
         lv_obj_add_flag(wcard, LV_OBJ_FLAG_GESTURE_BUBBLE);
-        lv_obj_align(wcard, LV_ALIGN_CENTER, 0, 34);
+        lv_obj_align(wcard, LV_ALIGN_CENTER, 0, 22);
         weather_detail_lbl_ = lv_label_create(wcard);
         lv_obj_set_style_text_align(weather_detail_lbl_, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_color(weather_detail_lbl_, lv_color_hex(0xE2E8F0), 0);
         lv_obj_center(weather_detail_lbl_);
 
-        lv_obj_t* wref = CreatePillBtn(app_weather_view_, "새로고침", 150, 48, 0x1D4ED8, 0x60A5FA, [](lv_event_t* e) {
-            static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->RequestInfoRefresh();
+        lv_obj_t* wwk_btn = CreatePillBtn(weather_today_box_, "주간 예보", 140, 46, 0x0F766E, 0x2DD4BF, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            self->weather_subpage_ = 1;
+            PlaySfxAsync(kSfxDialTickView());
+            self->UpdateWeatherUI();
         }, this);
-        lv_obj_align(wref, LV_ALIGN_BOTTOM_MID, 0, -64);
+        lv_obj_align(wwk_btn, LV_ALIGN_TOP_MID, -74, 334);
 
-        weather_time_lbl_ = lv_label_create(app_weather_view_);
+        lv_obj_t* wref = CreatePillBtn(weather_today_box_, "새로고침", 132, 46, 0x1D4ED8, 0x60A5FA, [](lv_event_t* e) {
+            PlaySfxAsync(kSfxClickOnView());
+            static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->RequestInfoRefresh(true);
+        }, this);
+        lv_obj_align(wref, LV_ALIGN_TOP_MID, 72, 334);
+
+        weather_time_lbl_ = lv_label_create(weather_today_box_);
         lv_obj_set_style_text_color(weather_time_lbl_, lv_color_hex(0x64748B), 0);
-        lv_obj_align(weather_time_lbl_, LV_ALIGN_BOTTOM_MID, 0, -22);
+        lv_obj_align(weather_time_lbl_, LV_ALIGN_BOTTOM_MID, 0, -24);
+
+        // Subpages 1 & 2: 7-Day Weekly Forecast (4 clean single-line rows per page, zero overlap)
+        weather_week_box_ = lv_obj_create(app_weather_view_);
+        MakeFullscreenPanel(weather_week_box_, 0x061024);
+        lv_obj_add_flag(weather_week_box_, LV_OBJ_FLAG_HIDDEN);
+
+        weather_wk_hdr_lbl_ = lv_label_create(weather_week_box_);
+        lv_obj_set_style_text_color(weather_wk_hdr_lbl_, lv_color_hex(0x5CE1FF), 0);
+        lv_obj_align(weather_wk_hdr_lbl_, LV_ALIGN_TOP_MID, 0, 26);
+
+        for (int i = 0; i < kWeatherWeekRows; ++i) {
+            lv_obj_t* row = lv_obj_create(weather_week_box_);
+            lv_obj_set_size(row, 326, 54);
+            lv_obj_set_style_radius(row, 16, 0);
+            lv_obj_set_style_bg_color(row, lv_color_hex(0x0E1E3A), 0);
+            lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(row, 2, 0);
+            lv_obj_set_style_border_color(row, lv_color_hex(0x1E3A5F), 0);
+            lv_obj_set_style_pad_all(row, 0, 0);
+            lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_add_flag(row, LV_OBJ_FLAG_GESTURE_BUBBLE);
+            lv_obj_align(row, LV_ALIGN_TOP_MID, 0, 76 + i * 62);
+            weather_wk_row_boxes_[i] = row;
+
+            lv_obj_t* dl = lv_label_create(row);
+            lv_obj_set_style_text_color(dl, lv_color_hex(0x93C5FD), 0);
+            lv_obj_align(dl, LV_ALIGN_LEFT_MID, 14, 0);
+            weather_wk_day_lbls_[i] = dl;
+
+            lv_obj_t* sl = lv_label_create(row);
+            lv_obj_set_style_text_color(sl, lv_color_hex(0xE2E8F0), 0);
+            lv_obj_align(sl, LV_ALIGN_LEFT_MID, 84, 0);
+            weather_wk_desc_lbls_[i] = sl;
+
+            lv_obj_t* tl = lv_label_create(row);
+            lv_obj_set_style_text_color(tl, lv_color_hex(0xFDE68A), 0);
+            lv_obj_align(tl, LV_ALIGN_RIGHT_MID, -14, 0);
+            weather_wk_temp_lbls_[i] = tl;
+        }
+
+        lv_obj_t* wk_today_btn = CreatePillBtn(weather_week_box_, "오늘", 110, 46, 0x1E293B, 0x64748B, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            self->weather_subpage_ = 0;
+            PlaySfxAsync(kSfxDialTickView());
+            self->UpdateWeatherUI();
+        }, this);
+        lv_obj_align(wk_today_btn, LV_ALIGN_TOP_MID, -68, 334);
+
+        lv_obj_t* wk_nav_btn = CreatePillBtn(weather_week_box_, "다음 3일", 136, 46, 0x1D4ED8, 0x60A5FA, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            self->weather_subpage_ = (self->weather_subpage_ == 1) ? 2 : 1;
+            PlaySfxAsync(kSfxDialTickView());
+            self->UpdateWeatherUI();
+        }, this, &weather_wk_nav_lbl_);
+        lv_obj_align(wk_nav_btn, LV_ALIGN_TOP_MID, 64, 334);
+
+        weather_wk_dots_lbl_ = lv_label_create(weather_week_box_);
+        lv_obj_set_style_text_color(weather_wk_dots_lbl_, lv_color_hex(0x64748B), 0);
+        lv_obj_align(weather_wk_dots_lbl_, LV_ALIGN_BOTTOM_MID, 0, -24);
 
         // ---- 2. Schedule (includes voice alarms/reminders) ----
         app_schedule_view_ = make_view(0x0D0A24);
@@ -3863,6 +4047,19 @@ private:
                     lv_indev_wait_release(indev);
                     self->SwitchFidgetToy(static_cast<int>(self->fidget_toy_) - 1, true);
                 }
+            } else if (self->active_app_ == kAppWeather) {
+                // Inside Native Weather App: 0ms Left/Right swipe cycles Today <-> Week 1-4 <-> Week 5-7!
+                if (dir == LV_DIR_LEFT) {
+                    lv_indev_wait_release(indev);
+                    self->weather_subpage_ = (self->weather_subpage_ + 1) % 3;
+                    PlaySfxAsync(kSfxDialTickView());
+                    self->UpdateWeatherUI();
+                } else if (dir == LV_DIR_RIGHT) {
+                    lv_indev_wait_release(indev);
+                    self->weather_subpage_ = (self->weather_subpage_ + 2) % 3;
+                    PlaySfxAsync(kSfxDialTickView());
+                    self->UpdateWeatherUI();
+                }
             } else if (self->active_app_ == kAppCoupang) {
                 // Inside Native Coupang App: 0ms Left/Right swipe switches products / cart pages!
                 if (dir == LV_DIR_LEFT) {
@@ -3941,9 +4138,10 @@ public:
 
     std::string ShowPageByVoice(int page) {
         if (page == 1 || page == 2) {
-            InfoSnapshot snap = FetchInfoSync();
+            InfoSnapshot snap = FetchInfoSync(false);
             DisplayLockGuard lock(this);
             ApplyInfoSnapshot(snap);
+            if (page == 1) weather_subpage_ = 0;
             OpenApp(page == 1 ? kAppWeather : kAppSchedule, false);
             return (page == 1) ? weather_text_ : schedule_text_;
         } else if (page == 3) {
@@ -3972,6 +4170,14 @@ public:
             GoToTopPage(kPageHome);
             TriggerNativeReaction("winking", kSfxNoseView());
             return "네이티브 톡톡 놀이를 시작했습니다.";
+        }
+        if (name == "weather_week" || name == "weekly_weather") {
+            InfoSnapshot snap = FetchInfoSync(false);
+            DisplayLockGuard lock(this);
+            ApplyInfoSnapshot(snap);
+            weather_subpage_ = 1;
+            OpenApp(kAppWeather, false);
+            return "주간 날씨 화면을 열었습니다.";
         }
         if (name == "weather") return ShowPageByVoice(1);
         if (name == "schedule") return ShowPageByVoice(2);
@@ -4346,7 +4552,7 @@ private:
             });
 
         mcp_server.AddTool("self.ui.show_card",
-            "Display a native app or PC card on the device (fidget, clock, apps, weather, schedule, alarm, timer, calc, crosshair, gravity, poke, settings, coupang).",
+            "Display a native app or PC card on the device (fidget, clock, apps, weather, weather_week, schedule, alarm, timer, calc, crosshair, gravity, poke, settings, wifi, coupang).",
             PropertyList({Property("name", kPropertyTypeString)}),
             [this](const PropertyList& properties) {
                 return display_->ShowCardByVoice(properties["name"].value<std::string>());
