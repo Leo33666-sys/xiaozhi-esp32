@@ -320,13 +320,33 @@ private:
     int grav_color_idx_ = 0;
     int64_t last_bounce_sfx_us_ = 0;
 
-    // Settings UI & State
+    // Settings UI & State (3-subpage: 0=Main, 1=Sleep Timers, 2=Battery Usage Graph)
+    struct BattSample {
+        uint8_t pct = 0;
+        bool chg = false;
+    };
+    static constexpr int kBattBars = 24;
+    int settings_subpage_ = 0;
+    lv_obj_t* set_main_box_ = nullptr;
+    lv_obj_t* set_sleep_box_ = nullptr;
+    lv_obj_t* set_batt_box_ = nullptr;
     lv_obj_t* set_batt_lbl_ = nullptr;
     lv_obj_t* set_imu_lbl_ = nullptr;
     lv_obj_t* set_bright_lbl_ = nullptr;
     lv_obj_t* set_vol_lbl_ = nullptr;
-    lv_obj_t* set_sleep_sw_ = nullptr;
+    lv_obj_t* set_sleep_mode_lbl_ = nullptr;
+    lv_obj_t* set_dim_lbl_ = nullptr;
+    lv_obj_t* set_off_lbl_ = nullptr;
+    lv_obj_t* batt_stat_lbl_ = nullptr;
+    lv_obj_t* batt_meta_lbl_ = nullptr;
+    lv_obj_t* batt_bars_[kBattBars] = {nullptr};
     bool sleep_enabled_ = true;
+    int sleep_dim_min_ = 1;   // NVS wifi/sleep_dim_min (0 = off, default 1 min)
+    int sleep_off_min_ = 5;   // NVS wifi/sleep_off_min (0 = off, default 5 min)
+    std::vector<BattSample> batt_hist_;
+    int batt_sample_sec_ = 0;
+    int batt_dischg_start_pct_ = -1;
+    int64_t batt_dischg_start_sec_ = 0;
 
     // ===== On-Board Wi-Fi Scanner, Touch Keypad & OTA URL Manager =====
     struct WifiScanItem {
@@ -1801,6 +1821,7 @@ private:
                 return;  // SwitchFidgetToy calls SyncVisibleLayers()
             case kAppSettings:
                 show_only(app_settings_view_);
+                LoadSleepConfigFromNvs();
                 UpdateSettingsUI();
                 break;
             case kAppWifi:
@@ -2316,8 +2337,139 @@ private:
         if (grav_ball_) lv_obj_set_style_bg_color(grav_ball_, lv_color_hex(c), 0);
     }
 
-    // ===== Settings Update =====
+    // ===== Sleep Timer NVS & Battery Usage Graph Helpers =====
+    void LoadSleepConfigFromNvs() {
+        Settings st("wifi", false);
+        sleep_enabled_ = st.GetBool("sleep_mode", true);
+        int dim_v = st.GetInt("sleep_dim_min", -1);
+        int off_v = st.GetInt("sleep_off_min", -1);
+        sleep_dim_min_ = (dim_v >= 0 && dim_v <= 1440) ? dim_v : 1;
+        sleep_off_min_ = (off_v >= 0 && off_v <= 1440) ? off_v : 5;
+    }
+
+    void SaveSleepConfigToNvs() {
+        Settings st("wifi", true);
+        st.SetBool("sleep_mode", sleep_enabled_);
+        st.SetInt("sleep_dim_min", sleep_dim_min_);
+        st.SetInt("sleep_off_min", sleep_off_min_);
+        if (on_sleep_toggle_) {
+            bool en = sleep_enabled_;
+            auto cb = on_sleep_toggle_;
+            Application::GetInstance().Schedule([cb, en]() { cb(en); });
+        }
+    }
+
+    void RecordBatterySample(bool force) {
+        auto& board = Board::GetInstance();
+        int batt = 0;
+        bool chg = false, dischg = false;
+        board.GetBatteryLevel(batt, chg, dischg);
+        if (batt < 0) batt = 0;
+        if (batt > 100) batt = 100;
+
+        int64_t now_s = esp_timer_get_time() / 1000000LL;
+        if (dischg) {
+            if (batt_dischg_start_pct_ < 0 || batt > batt_dischg_start_pct_) {
+                batt_dischg_start_pct_ = batt;
+                batt_dischg_start_sec_ = now_s;
+            }
+        } else {
+            batt_dischg_start_pct_ = -1;
+            batt_dischg_start_sec_ = 0;
+        }
+
+        if (force || batt_hist_.empty()) {
+            batt_hist_.push_back({static_cast<uint8_t>(batt), chg});
+            if (static_cast<int>(batt_hist_.size()) > kBattBars) {
+                batt_hist_.erase(batt_hist_.begin());
+            }
+        } else {
+            batt_hist_.back().pct = static_cast<uint8_t>(batt);
+            batt_hist_.back().chg = chg;
+        }
+    }
+
+    void UpdateBatteryGraphUI() {
+        auto& board = Board::GetInstance();
+        int batt = 0;
+        bool chg = false, dischg = false;
+        board.GetBatteryLevel(batt, chg, dischg);
+        float temp_c = 0.0f;
+        bool has_temp = (pmic_ != nullptr) && pmic_->GetTemperature(temp_c);
+
+        if (batt_stat_lbl_) {
+            const char* st_txt = chg ? "충전중" : (dischg ? "사용중" : "완충");
+            if (has_temp) {
+                lv_label_set_text_fmt(batt_stat_lbl_, "%d%% · %s · %d°C",
+                                      batt, st_txt, static_cast<int>(std::lround(temp_c)));
+            } else {
+                lv_label_set_text_fmt(batt_stat_lbl_, "%d%% · %s", batt, st_txt);
+            }
+            lv_obj_set_style_text_color(batt_stat_lbl_,
+                                        lv_color_hex(chg ? 0x38BDF8 : (batt < 20 ? 0xFB7185 : 0x4ADE80)), 0);
+        }
+
+        int cnt = static_cast<int>(batt_hist_.size());
+        int min_p = 100, max_p = 0;
+        for (int i = 0; i < kBattBars; ++i) {
+            if (!batt_bars_[i]) continue;
+            // Right-align recorded samples so newest is always on the right edge
+            int hist_idx = i - (kBattBars - cnt);
+            if (hist_idx >= 0 && hist_idx < cnt) {
+                const auto& s = batt_hist_[hist_idx];
+                int p = s.pct;
+                if (p < min_p) min_p = p;
+                if (p > max_p) max_p = p;
+                int h = std::max(6, (p * 124) / 100);
+                uint32_t col = s.chg ? 0x38BDF8 : (p >= 50 ? 0x4ADE80 : (p >= 20 ? 0xFBBF24 : 0xFB7185));
+                lv_obj_set_size(batt_bars_[i], 9, h);
+                lv_obj_set_pos(batt_bars_[i], 22 + i * 12, 146 - h);
+                lv_obj_set_style_bg_color(batt_bars_[i], lv_color_hex(col), 0);
+                lv_obj_remove_flag(batt_bars_[i], LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(batt_bars_[i], LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+
+        if (batt_meta_lbl_) {
+            int64_t elapsed_s = (batt_dischg_start_sec_ > 0)
+                                    ? (esp_timer_get_time() / 1000000LL - batt_dischg_start_sec_)
+                                    : 0;
+            int drop = (batt_dischg_start_pct_ >= 0) ? (batt_dischg_start_pct_ - batt) : 0;
+            if (dischg && drop >= 2 && elapsed_s >= 120) {
+                int rem_min = static_cast<int>((static_cast<int64_t>(batt) * elapsed_s) / (drop * 60LL));
+                int rem_h = rem_min / 60;
+                int rem_m = rem_min % 60;
+                if (rem_h > 0) {
+                    lv_label_set_text_fmt(batt_meta_lbl_, "예상 %d시간 %d분 남음", rem_h, rem_m);
+                } else {
+                    lv_label_set_text_fmt(batt_meta_lbl_, "예상 약 %d분 남음", rem_m);
+                }
+            } else if (cnt > 0) {
+                int span_min = std::max(1, (cnt - 1) * 2);
+                lv_label_set_text_fmt(batt_meta_lbl_, "최고 %d%% · 최저 %d%% (%d분)", max_p, min_p, span_min);
+            } else {
+                lv_label_set_text(batt_meta_lbl_, "기록 수집 중 (2분 간격)");
+            }
+        }
+    }
+
+    // ===== Settings Update (0=Main, 1=Sleep Timers, 2=Battery Graph) =====
     void UpdateSettingsUI() {
+        if (settings_subpage_ < 0 || settings_subpage_ > 2) settings_subpage_ = 0;
+
+        auto show_sub = [&](lv_obj_t* target) {
+            lv_obj_t* subs[] = {set_main_box_, set_sleep_box_, set_batt_box_};
+            for (lv_obj_t* b : subs) {
+                if (!b) continue;
+                if (b == target) lv_obj_remove_flag(b, LV_OBJ_FLAG_HIDDEN);
+                else lv_obj_add_flag(b, LV_OBJ_FLAG_HIDDEN);
+            }
+        };
+        if (settings_subpage_ == 0) show_sub(set_main_box_);
+        else if (settings_subpage_ == 1) show_sub(set_sleep_box_);
+        else show_sub(set_batt_box_);
+
         auto& board = Board::GetInstance();
         int bright = board.GetBacklight() ? board.GetBacklight()->brightness() : 80;
         int vol = board.GetAudioCodec() ? board.GetAudioCodec()->output_volume() : 70;
@@ -2330,29 +2482,55 @@ private:
         if (set_batt_lbl_) {
             if (has_temp) {
                 int temp_int = static_cast<int>(std::lround(temp_c));
-                lv_label_set_text_fmt(set_batt_lbl_, "배터리 %d%%%s  %d°C",
+                lv_label_set_text_fmt(set_batt_lbl_, "배터리 %d%%%s · %d°C",
                                       batt, chg ? " 충전" : "", temp_int);
             } else {
-                lv_label_set_text_fmt(set_batt_lbl_, "배터리 %d%%%s", batt, chg ? " (충전중)" : "");
+                lv_label_set_text_fmt(set_batt_lbl_, "배터리 %d%%%s", batt, chg ? " 충전" : "");
             }
         }
         if (set_imu_lbl_) {
             if (imu_ && imu_->IsReady()) {
-                lv_label_set_text_fmt(set_imu_lbl_, "6축 센서 정상 (0x%02X)", imu_->Address());
+                lv_label_set_text(set_imu_lbl_, "6축 센서 정상 · 좌/우 스와이프");
             } else {
-                lv_label_set_text(set_imu_lbl_, "6축 센서 미감지");
+                lv_label_set_text(set_imu_lbl_, "좌/우 스와이프로 절전·배터리");
             }
         }
         if (set_bright_lbl_) lv_label_set_text_fmt(set_bright_lbl_, "밝기 %d%%", bright);
         if (set_vol_lbl_) lv_label_set_text_fmt(set_vol_lbl_, "소리 %d%%", vol);
-        if (set_sleep_sw_) {
-            if (sleep_enabled_) lv_obj_add_state(set_sleep_sw_, LV_STATE_CHECKED);
-            else lv_obj_remove_state(set_sleep_sw_, LV_STATE_CHECKED);
+
+        if (set_sleep_mode_lbl_) {
+            lv_label_set_text(set_sleep_mode_lbl_, sleep_enabled_ ? "자동절전 : 켜짐" : "자동절전 : 꺼짐");
+        }
+        if (set_dim_lbl_) {
+            if (sleep_dim_min_ <= 0) lv_label_set_text(set_dim_lbl_, "어두워짐 : 안함");
+            else lv_label_set_text_fmt(set_dim_lbl_, "어두워짐 : %d분", sleep_dim_min_);
+        }
+        if (set_off_lbl_) {
+            if (sleep_off_min_ <= 0) lv_label_set_text(set_off_lbl_, "자동 꺼짐 : 안함");
+            else lv_label_set_text_fmt(set_off_lbl_, "자동 꺼짐 : %d분", sleep_off_min_);
+        }
+
+        if (settings_subpage_ == 2) {
+            UpdateBatteryGraphUI();
         }
     }
 
     // ===== 1-Second Tick =====
     void OnSecondTick() {
+        // Record battery history every 120 seconds (first sample immediately)
+        batt_sample_sec_++;
+        if (batt_hist_.empty() && batt_sample_sec_ >= 2) {
+            RecordBatterySample(true);
+            batt_sample_sec_ = 0;
+        } else if (batt_sample_sec_ >= 120) {
+            RecordBatterySample(true);
+            batt_sample_sec_ = 0;
+        } else if (batt_sample_sec_ % 10 == 0 && !batt_hist_.empty()) {
+            RecordBatterySample(false);
+        }
+        if (active_app_ == kAppSettings && settings_subpage_ == 2 && (batt_sample_sec_ % 5 == 0)) {
+            UpdateBatteryGraphUI();
+        }
         if (active_app_ == kAppNone && top_page_ == kPageClock) {
             UpdateClockUI();
         }
@@ -3290,25 +3468,26 @@ private:
         app_fidget_view_ = make_view(0x04060D);
         BuildFidgetHubView(app_fidget_view_);
 
-        // ---- 8. Settings (Accessible ONLY from Galaxy Watch Quick Panel!) ----
+        // ---- 8. Settings (3 Subpages: 0=Main, 1=Sleep Timers, 2=Battery Graph) ----
         app_settings_view_ = make_view(0x080B14);
-        lv_obj_t* sethdr = lv_label_create(app_settings_view_);
-        lv_label_set_text(sethdr, "설정");
+
+        // Subpage 0: Main Settings
+        set_main_box_ = lv_obj_create(app_settings_view_);
+        MakeFullscreenPanel(set_main_box_, 0x080B14);
+
+        lv_obj_t* sethdr = lv_label_create(set_main_box_);
+        lv_label_set_text(sethdr, "설정 · ● ○ ○");
         lv_obj_set_style_text_color(sethdr, lv_color_hex(0x94A3B8), 0);
-        lv_obj_align(sethdr, LV_ALIGN_TOP_MID, 0, 30);
+        lv_obj_align(sethdr, LV_ALIGN_TOP_MID, 0, 26);
 
-        set_batt_lbl_ = lv_label_create(app_settings_view_);
+        set_batt_lbl_ = lv_label_create(set_main_box_);
         lv_obj_set_style_text_color(set_batt_lbl_, lv_color_hex(0x4ADE80), 0);
-        lv_obj_align(set_batt_lbl_, LV_ALIGN_TOP_MID, 0, 74);
+        lv_obj_align(set_batt_lbl_, LV_ALIGN_TOP_MID, 0, 68);
 
-        set_imu_lbl_ = lv_label_create(app_settings_view_);
-        lv_obj_set_style_text_color(set_imu_lbl_, lv_color_hex(0x5CE1FF), 0);
-        lv_obj_align(set_imu_lbl_, LV_ALIGN_TOP_MID, 0, 114);
-
-        set_bright_lbl_ = lv_label_create(app_settings_view_);
+        set_bright_lbl_ = lv_label_create(set_main_box_);
         lv_obj_set_style_text_color(set_bright_lbl_, lv_color_hex(0xFFFFFF), 0);
-        lv_obj_align(set_bright_lbl_, LV_ALIGN_TOP_MID, 0, 168);
-        lv_obj_t* b_dn = CreatePillBtn(app_settings_view_, "-", 58, 44, 0x1E293B, 0x475569, [](lv_event_t* e) {
+        lv_obj_align(set_bright_lbl_, LV_ALIGN_TOP_MID, 0, 122);
+        lv_obj_t* b_dn = CreatePillBtn(set_main_box_, "-", 58, 44, 0x1E293B, 0x475569, [](lv_event_t* e) {
             auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
             auto* bl = Board::GetInstance().GetBacklight();
             if (bl) {
@@ -3319,8 +3498,8 @@ private:
                 lv_label_set_text_fmt(self->set_bright_lbl_, "밝기 %d%%", v);
             }
         }, this);
-        lv_obj_align(b_dn, LV_ALIGN_TOP_MID, -124, 160);
-        lv_obj_t* b_up = CreatePillBtn(app_settings_view_, "+", 58, 44, 0x1E293B, 0x475569, [](lv_event_t* e) {
+        lv_obj_align(b_dn, LV_ALIGN_TOP_MID, -124, 114);
+        lv_obj_t* b_up = CreatePillBtn(set_main_box_, "+", 58, 44, 0x1E293B, 0x475569, [](lv_event_t* e) {
             auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
             auto* bl = Board::GetInstance().GetBacklight();
             if (bl) {
@@ -3331,12 +3510,12 @@ private:
                 lv_label_set_text_fmt(self->set_bright_lbl_, "밝기 %d%%", v);
             }
         }, this);
-        lv_obj_align(b_up, LV_ALIGN_TOP_MID, 124, 160);
+        lv_obj_align(b_up, LV_ALIGN_TOP_MID, 124, 114);
 
-        set_vol_lbl_ = lv_label_create(app_settings_view_);
+        set_vol_lbl_ = lv_label_create(set_main_box_);
         lv_obj_set_style_text_color(set_vol_lbl_, lv_color_hex(0xFFFFFF), 0);
-        lv_obj_align(set_vol_lbl_, LV_ALIGN_TOP_MID, 0, 224);
-        lv_obj_t* v_dn = CreatePillBtn(app_settings_view_, "-", 58, 44, 0x1E293B, 0x475569, [](lv_event_t* e) {
+        lv_obj_align(set_vol_lbl_, LV_ALIGN_TOP_MID, 0, 180);
+        lv_obj_t* v_dn = CreatePillBtn(set_main_box_, "-", 58, 44, 0x1E293B, 0x475569, [](lv_event_t* e) {
             auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
             auto* c = Board::GetInstance().GetAudioCodec();
             if (c) {
@@ -3347,8 +3526,8 @@ private:
                 lv_label_set_text_fmt(self->set_vol_lbl_, "소리 %d%%", v);
             }
         }, this);
-        lv_obj_align(v_dn, LV_ALIGN_TOP_MID, -124, 216);
-        lv_obj_t* v_up = CreatePillBtn(app_settings_view_, "+", 58, 44, 0x1E293B, 0x475569, [](lv_event_t* e) {
+        lv_obj_align(v_dn, LV_ALIGN_TOP_MID, -124, 172);
+        lv_obj_t* v_up = CreatePillBtn(set_main_box_, "+", 58, 44, 0x1E293B, 0x475569, [](lv_event_t* e) {
             auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
             auto* c = Board::GetInstance().GetAudioCodec();
             if (c) {
@@ -3359,35 +3538,175 @@ private:
                 lv_label_set_text_fmt(self->set_vol_lbl_, "소리 %d%%", v);
             }
         }, this);
-        lv_obj_align(v_up, LV_ALIGN_TOP_MID, 124, 216);
+        lv_obj_align(v_up, LV_ALIGN_TOP_MID, 124, 172);
 
-        lv_obj_t* slp_lbl = lv_label_create(app_settings_view_);
-        lv_label_set_text(slp_lbl, "자동절전");
-        lv_obj_set_style_text_color(slp_lbl, lv_color_hex(0xCBD5E1), 0);
-        lv_obj_align(slp_lbl, LV_ALIGN_TOP_MID, -68, 282);
-
-        set_sleep_sw_ = lv_switch_create(app_settings_view_);
-        lv_obj_set_size(set_sleep_sw_, 82, 42);
-        lv_obj_align(set_sleep_sw_, LV_ALIGN_TOP_MID, 66, 276);
-        lv_obj_add_event_cb(set_sleep_sw_, [](lv_event_t* e) {
+        lv_obj_t* slp_nav = CreatePillBtn(set_main_box_, "절전 시간", 148, 48, 0x0F766E, 0x2DD4BF, [](lv_event_t* e) {
             auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
-            self->sleep_enabled_ = lv_obj_has_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
-            if (self->on_sleep_toggle_) {
-                bool en = self->sleep_enabled_;
-                auto cb = self->on_sleep_toggle_;
-                Application::GetInstance().Schedule([cb, en]() { cb(en); });
-            }
-        }, LV_EVENT_VALUE_CHANGED, this);
+            self->settings_subpage_ = 1;
+            PlaySfxAsync(kSfxDialTickView());
+            self->UpdateSettingsUI();
+        }, this);
+        lv_obj_align(slp_nav, LV_ALIGN_TOP_MID, -78, 238);
 
-        lv_obj_t* wf_btn = CreatePillBtn(app_settings_view_, "Wi-Fi/OTA", 142, 48, 0x1E3A8A, 0x60A5FA, [](lv_event_t* e) {
+        lv_obj_t* bat_nav = CreatePillBtn(set_main_box_, "배터리", 148, 48, 0x14532D, 0x4ADE80, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            self->settings_subpage_ = 2;
+            PlaySfxAsync(kSfxDialTickView());
+            self->UpdateSettingsUI();
+        }, this);
+        lv_obj_align(bat_nav, LV_ALIGN_TOP_MID, 78, 238);
+
+        lv_obj_t* wf_btn = CreatePillBtn(set_main_box_, "Wi-Fi/OTA", 148, 48, 0x1E3A8A, 0x60A5FA, [](lv_event_t* e) {
             static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->OpenApp(kAppWifi);
         }, this);
-        lv_obj_align(wf_btn, LV_ALIGN_BOTTOM_MID, -78, -58);
+        lv_obj_align(wf_btn, LV_ALIGN_TOP_MID, -78, 298);
 
-        lv_obj_t* rb_btn = CreatePillBtn(app_settings_view_, "재부팅", 122, 48, 0x7F1D1D, 0xF87171, [](lv_event_t* e) {
+        lv_obj_t* rb_btn = CreatePillBtn(set_main_box_, "재부팅", 148, 48, 0x7F1D1D, 0xF87171, [](lv_event_t* e) {
             Application::GetInstance().Schedule([]() { Application::GetInstance().Reboot(); });
         }, this);
-        lv_obj_align(rb_btn, LV_ALIGN_BOTTOM_MID, 76, -58);
+        lv_obj_align(rb_btn, LV_ALIGN_TOP_MID, 78, 298);
+
+        set_imu_lbl_ = lv_label_create(set_main_box_);
+        lv_obj_set_style_text_color(set_imu_lbl_, lv_color_hex(0x64748B), 0);
+        lv_obj_align(set_imu_lbl_, LV_ALIGN_BOTTOM_MID, 0, -24);
+
+        // Subpage 1: Sleep & Power-Off Timer Config (Saved to NVS)
+        set_sleep_box_ = lv_obj_create(app_settings_view_);
+        MakeFullscreenPanel(set_sleep_box_, 0x080B14);
+        lv_obj_add_flag(set_sleep_box_, LV_OBJ_FLAG_HIDDEN);
+
+        lv_obj_t* slphdr = lv_label_create(set_sleep_box_);
+        lv_label_set_text(slphdr, "절전 시간 · ○ ● ○");
+        lv_obj_set_style_text_color(slphdr, lv_color_hex(0x5CE1FF), 0);
+        lv_obj_align(slphdr, LV_ALIGN_TOP_MID, 0, 28);
+
+        lv_obj_t* sm_btn = CreatePillBtn(set_sleep_box_, "자동절전 : 켜짐", 296, 52, 0x1E293B, 0x818CF8, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            self->sleep_enabled_ = !self->sleep_enabled_;
+            self->SaveSleepConfigToNvs();
+            PlaySfxAsync(self->sleep_enabled_ ? kSfxClickOnView() : kSfxClickOffView());
+            self->UpdateSettingsUI();
+        }, this, &set_sleep_mode_lbl_);
+        lv_obj_align(sm_btn, LV_ALIGN_TOP_MID, 0, 82);
+
+        lv_obj_t* dim_btn = CreatePillBtn(set_sleep_box_, "어두워짐 : 1분", 310, 54, 0x0C3559, 0x38BDF8, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            static const int kDimPresets[] = {1, 2, 3, 5, 10, 0};
+            int next = kDimPresets[0];
+            for (int i = 0; i < 6; ++i) {
+                if (self->sleep_dim_min_ == kDimPresets[i]) {
+                    next = kDimPresets[(i + 1) % 6];
+                    break;
+                }
+            }
+            self->sleep_dim_min_ = next;
+            self->SaveSleepConfigToNvs();
+            PlaySfxAsync(kSfxDialTickView());
+            self->UpdateSettingsUI();
+        }, this, &set_dim_lbl_);
+        lv_obj_align(dim_btn, LV_ALIGN_TOP_MID, 0, 150);
+
+        lv_obj_t* off_btn = CreatePillBtn(set_sleep_box_, "자동 꺼짐 : 5분", 310, 54, 0x2D1624, 0xFB7185, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            static const int kOffPresets[] = {5, 10, 30, 60, 0};
+            int next = kOffPresets[0];
+            for (int i = 0; i < 5; ++i) {
+                if (self->sleep_off_min_ == kOffPresets[i]) {
+                    next = kOffPresets[(i + 1) % 5];
+                    break;
+                }
+            }
+            self->sleep_off_min_ = next;
+            self->SaveSleepConfigToNvs();
+            PlaySfxAsync(kSfxDialTickView());
+            self->UpdateSettingsUI();
+        }, this, &set_off_lbl_);
+        lv_obj_align(off_btn, LV_ALIGN_TOP_MID, 0, 220);
+
+        lv_obj_t* slp_hint = lv_label_create(set_sleep_box_);
+        lv_label_set_text(slp_hint, "화면 터치 시 즉시 깨어남");
+        lv_obj_set_style_text_color(slp_hint, lv_color_hex(0x94A3B8), 0);
+        lv_obj_align(slp_hint, LV_ALIGN_TOP_MID, 0, 294);
+
+        lv_obj_t* slp_back = CreatePillBtn(set_sleep_box_, "기본 설정", 156, 46, 0x1E293B, 0x64748B, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            self->settings_subpage_ = 0;
+            PlaySfxAsync(kSfxDialTickView());
+            self->UpdateSettingsUI();
+        }, this);
+        lv_obj_align(slp_back, LV_ALIGN_TOP_MID, 0, 348);
+
+        // Subpage 2: Battery Usage Graph (24 bars, 2-min intervals)
+        set_batt_box_ = lv_obj_create(app_settings_view_);
+        MakeFullscreenPanel(set_batt_box_, 0x080B14);
+        lv_obj_add_flag(set_batt_box_, LV_OBJ_FLAG_HIDDEN);
+
+        lv_obj_t* bathdr = lv_label_create(set_batt_box_);
+        lv_label_set_text(bathdr, "배터리 · ○ ○ ●");
+        lv_obj_set_style_text_color(bathdr, lv_color_hex(0x4ADE80), 0);
+        lv_obj_align(bathdr, LV_ALIGN_TOP_MID, 0, 26);
+
+        batt_stat_lbl_ = lv_label_create(set_batt_box_);
+        lv_obj_set_style_text_color(batt_stat_lbl_, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_align(batt_stat_lbl_, LV_ALIGN_TOP_MID, 0, 66);
+
+        lv_obj_t* gcard = lv_obj_create(set_batt_box_);
+        lv_obj_set_size(gcard, 330, 166);
+        lv_obj_set_style_radius(gcard, 18, 0);
+        lv_obj_set_style_bg_color(gcard, lv_color_hex(0x0B1528), 0);
+        lv_obj_set_style_bg_opa(gcard, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(gcard, 2, 0);
+        lv_obj_set_style_border_color(gcard, lv_color_hex(0x1E3A5F), 0);
+        lv_obj_set_style_pad_all(gcard, 0, 0);
+        lv_obj_remove_flag(gcard, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(gcard, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        lv_obj_align(gcard, LV_ALIGN_TOP_MID, 0, 112);
+
+        // Guide lines (100%, 50%, 0%)
+        const int guide_ys[3] = {22, 84, 146};
+        for (int g = 0; g < 3; ++g) {
+            lv_obj_t* gl = lv_obj_create(gcard);
+            lv_obj_remove_style_all(gl);
+            lv_obj_set_size(gl, 302, 1);
+            lv_obj_set_style_bg_color(gl, lv_color_hex(0x1E293B), 0);
+            lv_obj_set_style_bg_opa(gl, LV_OPA_COVER, 0);
+            lv_obj_set_pos(gl, 14, guide_ys[g]);
+            lv_obj_remove_flag(gl, LV_OBJ_FLAG_CLICKABLE);
+        }
+
+        for (int i = 0; i < kBattBars; ++i) {
+            lv_obj_t* bar = lv_obj_create(gcard);
+            lv_obj_remove_style_all(bar);
+            lv_obj_set_size(bar, 9, 10);
+            lv_obj_set_style_radius(bar, 3, 0);
+            lv_obj_set_style_bg_color(bar, lv_color_hex(0x4ADE80), 0);
+            lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+            lv_obj_remove_flag(bar, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_add_flag(bar, LV_OBJ_FLAG_HIDDEN);
+            batt_bars_[i] = bar;
+        }
+
+        batt_meta_lbl_ = lv_label_create(set_batt_box_);
+        lv_obj_set_style_text_color(batt_meta_lbl_, lv_color_hex(0x94A3B8), 0);
+        lv_obj_align(batt_meta_lbl_, LV_ALIGN_TOP_MID, 0, 290);
+
+        lv_obj_t* bat_back = CreatePillBtn(set_batt_box_, "설정으로", 136, 46, 0x1E293B, 0x64748B, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            self->settings_subpage_ = 0;
+            PlaySfxAsync(kSfxDialTickView());
+            self->UpdateSettingsUI();
+        }, this);
+        lv_obj_align(bat_back, LV_ALIGN_TOP_MID, -74, 346);
+
+        lv_obj_t* bat_clr = CreatePillBtn(set_batt_box_, "초기화", 122, 46, 0x334155, 0x64748B, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            self->batt_hist_.clear();
+            self->batt_dischg_start_pct_ = -1;
+            self->RecordBatterySample(true);
+            PlaySfxAsync(kSfxClickOffView());
+            self->UpdateBatteryGraphUI();
+        }, this);
+        lv_obj_align(bat_clr, LV_ALIGN_TOP_MID, 72, 346);
 
         // ---- 9. On-Board Wi-Fi Scanner, Touch Keypad & OTA URL Manager ----
         app_wifi_view_ = make_view(0x060B18);
@@ -3929,11 +4248,7 @@ private:
         quick_sleep_btn_ = CreateRoundToggle(quick_panel_, "절전", 84, 0x282159, 0x818CF8, [](lv_event_t* e) {
             auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
             self->sleep_enabled_ = !self->sleep_enabled_;
-            if (self->on_sleep_toggle_) {
-                bool en = self->sleep_enabled_;
-                auto cb = self->on_sleep_toggle_;
-                Application::GetInstance().Schedule([cb, en]() { cb(en); });
-            }
+            self->SaveSleepConfigToNvs();
             PlaySfxAsync(self->sleep_enabled_ ? kSfxClickOnView() : kSfxClickOffView());
             self->RefreshQuickPanelUI();
         }, this, &quick_sleep_lbl_);
@@ -4059,6 +4374,19 @@ private:
                     self->weather_subpage_ = (self->weather_subpage_ + 2) % 3;
                     PlaySfxAsync(kSfxDialTickView());
                     self->UpdateWeatherUI();
+                }
+            } else if (self->active_app_ == kAppSettings) {
+                // Inside Settings: 0ms Left/Right swipe cycles Main <-> Sleep Timers <-> Battery Graph!
+                if (dir == LV_DIR_LEFT) {
+                    lv_indev_wait_release(indev);
+                    self->settings_subpage_ = (self->settings_subpage_ + 1) % 3;
+                    PlaySfxAsync(kSfxDialTickView());
+                    self->UpdateSettingsUI();
+                } else if (dir == LV_DIR_RIGHT) {
+                    lv_indev_wait_release(indev);
+                    self->settings_subpage_ = (self->settings_subpage_ + 2) % 3;
+                    PlaySfxAsync(kSfxDialTickView());
+                    self->UpdateSettingsUI();
                 }
             } else if (self->active_app_ == kAppCoupang) {
                 // Inside Native Coupang App: 0ms Left/Right swipe switches products / cart pages!
@@ -4218,8 +4546,21 @@ public:
         }
         if (name == "settings") {
             DisplayLockGuard lock(this);
+            settings_subpage_ = 0;
             OpenApp(kAppSettings, false);
             return "설정 화면을 열었습니다.";
+        }
+        if (name == "sleep") {
+            DisplayLockGuard lock(this);
+            settings_subpage_ = 1;
+            OpenApp(kAppSettings, false);
+            return "절전 시간 설정 화면을 열었습니다.";
+        }
+        if (name == "battery") {
+            DisplayLockGuard lock(this);
+            settings_subpage_ = 2;
+            OpenApp(kAppSettings, false);
+            return "배터리 사용량 그래프를 열었습니다.";
         }
         if (name == "wifi" || name == "ota") {
             DisplayLockGuard lock(this);
@@ -4270,6 +4611,7 @@ public:
         BuildAppPanel(screen);
         BuildQuickSettingsPanel(screen);
         SetupCardOverlay(screen);
+        LoadSleepConfigFromNvs();
 
         lv_obj_add_event_cb(screen, GestureEventCb, LV_EVENT_GESTURE, this);
         lv_display_add_event_cb(display_, rounder_event_cb, LV_EVENT_INVALIDATE_AREA, NULL);
@@ -4342,8 +4684,11 @@ private:
     esp_io_expander_handle_t io_expander = NULL;
     PowerSaveTimer* power_save_timer_;
     bool user_sleep_enabled_ = true;
+    int64_t last_touch_wake_us_ = 0;
 
     void InitializePowerSaveTimer() {
+        Settings st("wifi", false);
+        user_sleep_enabled_ = st.GetBool("sleep_mode", true);
         power_save_timer_ = new PowerSaveTimer(-1, 60, 300);
         power_save_timer_->OnEnterSleepMode([this]() {
             GetDisplay()->SetPowerSaveMode(true);
@@ -4353,7 +4698,7 @@ private:
             GetBacklight()->RestoreBrightness(); });
         power_save_timer_->OnShutdownRequest([this](){
             pmic_->PowerOff(); });
-        power_save_timer_->SetEnabled(true);
+        power_save_timer_->SetEnabled(user_sleep_enabled_);
     }
 
     void InitializeCodecI2c() {
@@ -4479,8 +4824,9 @@ private:
             },
             [this](bool enabled) {
                 user_sleep_enabled_ = enabled;
-                power_save_timer_->SetEnabled(enabled);
-                if (!enabled) power_save_timer_->WakeUp();
+                bool dischg = pmic_ ? pmic_->IsDischarging() : true;
+                power_save_timer_->SetEnabled(enabled && dischg);
+                power_save_timer_->WakeUp();
             });
         backlight_ = new CustomBacklight(panel_io);
         backlight_->RestoreBrightness();
@@ -4513,7 +4859,22 @@ private:
             .disp = lv_display_get_default(),
             .handle = tp,
         };
-        lvgl_port_add_touch(&touch_cfg);
+        lv_indev_t* touch_indev = lvgl_port_add_touch(&touch_cfg);
+        if (touch_indev != nullptr) {
+            // Wake immediately from dim/sleep on ANY screen touch (scheduled off LVGL thread to avoid lock deadlock)
+            lv_indev_add_event_cb(touch_indev, [](lv_event_t* e) {
+                auto* self = static_cast<WaveshareEsp32s3TouchAMOLED1inch75*>(lv_event_get_user_data(e));
+                if (!self) return;
+                int64_t now_us = esp_timer_get_time();
+                if (now_us - self->last_touch_wake_us_ < 400000LL) return;
+                self->last_touch_wake_us_ = now_us;
+                Application::GetInstance().Schedule([self]() {
+                    if (self->power_save_timer_) {
+                        self->power_save_timer_->WakeUp();
+                    }
+                });
+            }, LV_EVENT_PRESSED, this);
+        }
         ESP_LOGI(TAG, "Touch panel initialized successfully");
     }
 
@@ -4552,7 +4913,7 @@ private:
             });
 
         mcp_server.AddTool("self.ui.show_card",
-            "Display a native app or PC card on the device (fidget, clock, apps, weather, weather_week, schedule, alarm, timer, calc, crosshair, gravity, poke, settings, wifi, coupang).",
+            "Display a native app or PC card on the device (fidget, clock, apps, weather, weather_week, schedule, alarm, timer, calc, crosshair, gravity, poke, settings, sleep, battery, wifi, coupang).",
             PropertyList({Property("name", kPropertyTypeString)}),
             [this](const PropertyList& properties) {
                 return display_->ShowCardByVoice(properties["name"].value<std::string>());
@@ -4615,12 +4976,14 @@ public:
     }
 
     virtual bool GetBatteryLevel(int &level, bool &charging, bool &discharging) override {
+        static bool initialized = false;
         static bool last_discharging = false;
         charging = pmic_->IsCharging();
         discharging = pmic_->IsDischarging();
-        if (discharging != last_discharging) {
+        if (!initialized || discharging != last_discharging) {
             power_save_timer_->SetEnabled(user_sleep_enabled_ && discharging);
             last_discharging = discharging;
+            initialized = true;
         }
         level = pmic_->GetBatteryLevel();
         return true;

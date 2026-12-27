@@ -6,6 +6,7 @@ on:
     branches: [ main ]
     paths:
       - 'main/boards/waveshare/esp32-s3-touch-amoled-1.75/**'
+      - '.github/workflows/build-my-175c.yml'
 
 jobs:
   build:
@@ -20,7 +21,7 @@ jobs:
         shell: bash
         run: |
           source "$IDF_PATH/export.sh"
-          python scripts/build.py waveshare/esp32-s3-touch-amoled-1.75 --name esp32-s3-touch-amoled-1.75c
+          python scripts/build.py waveshare/esp32-s3-touch-amoled-1.75 --name esp32-s3-touch-amoled-1.75c --wake-word wn9_hilili_tts --wake-word-display-name "Hi, Lily"
 
       - name: Upload Firmware
         uses: actions/upload-artifact@v7
