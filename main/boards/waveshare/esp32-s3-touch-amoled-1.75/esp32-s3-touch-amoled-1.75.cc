@@ -1600,7 +1600,10 @@ private:
 
         alarm_switch_ = lv_switch_create(app_alarm_view_);
         lv_obj_set_size(alarm_switch_, 96, 48);
-        lv_obj_set_style_bg_color(alarm_switch_, lv_color_hex(0xFB7185), LV_PART_INDICATOR | LV_STATE_CHECKED);
+        lv_obj_set_style_bg_color(
+            alarm_switch_, lv_color_hex(0xFB7185),
+            static_cast<lv_style_selector_t>(LV_PART_INDICATOR) |
+                static_cast<lv_style_selector_t>(LV_STATE_CHECKED));
         lv_obj_align(alarm_switch_, LV_ALIGN_CENTER, 0, 38);
         lv_obj_add_event_cb(alarm_switch_, [](lv_event_t* e) {
             auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
