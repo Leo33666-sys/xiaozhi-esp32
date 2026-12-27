@@ -113,6 +113,7 @@ public:
         kAppFidget = 7,
         kAppSettings = 8,
         kAppWifi = 9,
+        kAppCoupang = 10,
     };
 
     enum FidgetToy {
@@ -191,6 +192,7 @@ private:
     lv_obj_t* app_fidget_view_ = nullptr;
     lv_obj_t* app_settings_view_ = nullptr;
     lv_obj_t* app_wifi_view_ = nullptr;
+    lv_obj_t* app_coupang_view_ = nullptr;
 
     // Weather UI
     lv_obj_t* weather_city_lbl_ = nullptr;
@@ -345,6 +347,65 @@ private:
     lv_obj_t* wifi_ota_box_ = nullptr;
     lv_obj_t* ota_cur_lbl_ = nullptr;
     std::string ota_draft_url_;
+
+    // ===== Native 0ms LVGL Coupang App (3 Pre-Cached 140x140 Thumbnails + Next-3 + Cart) =====
+    static constexpr int kCpThumbW = 140;
+    static constexpr int kCpThumbH = 140;
+    static constexpr size_t kCpThumbBytes = kCpThumbW * kCpThumbH * 2;
+    struct CpProduct {
+        std::string name;
+        std::string price;
+        bool rocket = false;
+    };
+    struct CpCartItem {
+        std::string name;
+        std::string price;
+        int qty = 1;
+    };
+    struct CpFetchReq {
+        CustomLcdDisplay* self;
+        std::string url;
+        bool load_thumbs = true;
+    };
+    struct CpAddReq {
+        CustomLcdDisplay* self;
+        int slot;
+        int qty;
+    };
+
+    lv_obj_t* cp_browse_box_ = nullptr;
+    lv_obj_t* cp_hdr_lbl_ = nullptr;
+    lv_obj_t* cp_thumb_card_ = nullptr;
+    lv_obj_t* cp_thumb_img_ = nullptr;
+    lv_obj_t* cp_name_lbl_ = nullptr;
+    lv_obj_t* cp_price_lbl_ = nullptr;
+    lv_obj_t* cp_qty_lbl_ = nullptr;
+    lv_obj_t* cp_toast_lbl_ = nullptr;
+    lv_obj_t* cp_more_btn_ = nullptr;
+
+    lv_obj_t* cp_cart_box_ = nullptr;
+    lv_obj_t* cp_cart_hdr_lbl_ = nullptr;
+    lv_obj_t* cp_cart_sub_lbl_ = nullptr;
+    lv_obj_t* cp_cart_row_boxes_[3] = {nullptr};
+    lv_obj_t* cp_cart_row_name_[3] = {nullptr};
+    lv_obj_t* cp_cart_row_meta_[3] = {nullptr};
+
+    uint8_t* cp_thumb_buf_[3] = {nullptr, nullptr, nullptr};
+    uint8_t* cp_thumb_tmp_ = nullptr;
+    lv_image_dsc_t cp_thumb_dsc_[3] = {};
+    bool cp_thumb_ready_[3] = {false, false, false};
+
+    std::vector<CpProduct> cp_items_;
+    std::vector<CpCartItem> cp_cart_items_;
+    std::string cp_cart_total_;
+    std::string cp_toast_msg_;
+    int cp_offset_ = 0;
+    int cp_total_items_ = 0;
+    int cp_slot_ = 0;
+    int cp_qty_ = 1;
+    int cp_cart_page_ = 0;
+    bool cp_in_cart_ = false;
+    std::atomic<bool> cp_busy_{false};
 
     // Timers
     lv_timer_t* sec_timer_ = nullptr;
@@ -711,6 +772,398 @@ private:
             if (xTaskCreate(FetchInfoTask, "info_fetch", 4096, this, 2, nullptr) != pdPASS) {
                 fetching_.store(false);
             }
+        }
+    }
+
+    // ===== Native 0ms Coupang App Helpers =====
+    static std::string HttpGetString(const std::string& url, int timeout_ms = 6000) {
+        std::string resp;
+        esp_http_client_config_t cfg = {};
+        cfg.url = url.c_str();
+        cfg.timeout_ms = timeout_ms;
+        esp_http_client_handle_t client = esp_http_client_init(&cfg);
+        if (!client) return resp;
+        if (esp_http_client_open(client, 0) == ESP_OK) {
+            esp_http_client_fetch_headers(client);
+            if (esp_http_client_get_status_code(client) == 200) {
+                char buf[512];
+                int n = 0;
+                while ((n = esp_http_client_read(client, buf, sizeof(buf) - 1)) > 0 && resp.size() < 16384) {
+                    buf[n] = '\0';
+                    resp.append(buf, n);
+                }
+            }
+            esp_http_client_close(client);
+        }
+        esp_http_client_cleanup(client);
+        return resp;
+    }
+
+    void UpdateCoupangUI() {
+        if (!cp_browse_box_ || !cp_cart_box_) return;
+        if (cp_in_cart_) {
+            lv_obj_add_flag(cp_browse_box_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(cp_cart_box_, LV_OBJ_FLAG_HIDDEN);
+
+            int total = static_cast<int>(cp_cart_items_.size());
+            int pages = std::max(1, (total + 2) / 3);
+            if (cp_cart_page_ >= pages) cp_cart_page_ = pages - 1;
+            if (cp_cart_page_ < 0) cp_cart_page_ = 0;
+
+            if (cp_cart_hdr_lbl_) {
+                lv_label_set_text_fmt(cp_cart_hdr_lbl_, "쿠팡 장바구니 (%d)", total);
+            }
+            if (cp_cart_sub_lbl_) {
+                if (cp_busy_.load()) {
+                    lv_label_set_text(cp_cart_sub_lbl_, "장바구니 불러오는 중...");
+                } else if (!cp_cart_total_.empty()) {
+                    lv_label_set_text_fmt(cp_cart_sub_lbl_, "예상 %s · %d/%d",
+                                          cp_cart_total_.c_str(), cp_cart_page_ + 1, pages);
+                } else {
+                    lv_label_set_text_fmt(cp_cart_sub_lbl_, "%d / %d 페이지", cp_cart_page_ + 1, pages);
+                }
+            }
+            for (int i = 0; i < 3; ++i) {
+                int idx = cp_cart_page_ * 3 + i;
+                if (!cp_cart_row_boxes_[i]) continue;
+                if (idx < total) {
+                    const auto& ci = cp_cart_items_[idx];
+                    if (cp_cart_row_name_[i]) lv_label_set_text(cp_cart_row_name_[i], ci.name.c_str());
+                    if (cp_cart_row_meta_[i]) {
+                        lv_label_set_text_fmt(cp_cart_row_meta_[i], "%d개   %s", ci.qty, ci.price.c_str());
+                    }
+                    lv_obj_remove_flag(cp_cart_row_boxes_[i], LV_OBJ_FLAG_HIDDEN);
+                } else if (i == 0 && total == 0) {
+                    if (cp_cart_row_name_[i]) {
+                        lv_label_set_text(cp_cart_row_name_[i],
+                                          cp_busy_.load() ? "불러오는 중..." : "장바구니가 비어 있어요");
+                    }
+                    if (cp_cart_row_meta_[i]) lv_label_set_text(cp_cart_row_meta_[i], "");
+                    lv_obj_remove_flag(cp_cart_row_boxes_[i], LV_OBJ_FLAG_HIDDEN);
+                } else {
+                    lv_obj_add_flag(cp_cart_row_boxes_[i], LV_OBJ_FLAG_HIDDEN);
+                }
+            }
+            return;
+        }
+
+        // Browse view
+        lv_obj_add_flag(cp_cart_box_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(cp_browse_box_, LV_OBJ_FLAG_HIDDEN);
+
+        int cnt = static_cast<int>(cp_items_.size());
+        if (cnt == 0) {
+            if (cp_hdr_lbl_) lv_label_set_text(cp_hdr_lbl_, "COUPANG");
+            if (cp_name_lbl_) {
+                lv_label_set_text(cp_name_lbl_,
+                                  cp_busy_.load() ? "상품 불러오는 중..." : "\"쿠팡에서 삼다수 검색해줘\"\n라고 말해봐!");
+            }
+            if (cp_price_lbl_) lv_label_set_text(cp_price_lbl_, "");
+            if (cp_qty_lbl_) lv_label_set_text(cp_qty_lbl_, "1개");
+            if (cp_thumb_img_) lv_obj_add_flag(cp_thumb_img_, LV_OBJ_FLAG_HIDDEN);
+            if (cp_toast_lbl_) {
+                if (cp_toast_msg_.empty()) lv_obj_add_flag(cp_toast_lbl_, LV_OBJ_FLAG_HIDDEN);
+                else {
+                    lv_label_set_text(cp_toast_lbl_, cp_toast_msg_.c_str());
+                    lv_obj_remove_flag(cp_toast_lbl_, LV_OBJ_FLAG_HIDDEN);
+                }
+            }
+            return;
+        }
+
+        if (cp_slot_ < 0) cp_slot_ = 0;
+        if (cp_slot_ >= cnt) cp_slot_ = cnt - 1;
+        const auto& it = cp_items_[cp_slot_];
+
+        if (cp_hdr_lbl_) {
+            const char* dots = (cp_slot_ == 0) ? "● ○ ○" : ((cp_slot_ == 1) ? "○ ● ○" : "○ ○ ●");
+            if (cnt == 1) dots = "●";
+            else if (cnt == 2) dots = (cp_slot_ == 0) ? "● ○" : "○ ●";
+            int abs_num = cp_offset_ + cp_slot_ + 1;
+            int tot = std::max(cp_total_items_, cp_offset_ + cnt);
+            lv_label_set_text_fmt(cp_hdr_lbl_, "%s   %d/%d", dots, abs_num, tot);
+        }
+        if (cp_thumb_card_) {
+            lv_obj_set_style_border_color(cp_thumb_card_,
+                                          lv_color_hex(it.rocket ? 0x38BDF8 : 0x475569), 0);
+        }
+        if (cp_thumb_img_) {
+            if (cp_thumb_ready_[cp_slot_] && cp_thumb_buf_[cp_slot_]) {
+                lv_image_set_src(cp_thumb_img_, &cp_thumb_dsc_[cp_slot_]);
+                lv_obj_remove_flag(cp_thumb_img_, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_invalidate(cp_thumb_img_);
+            } else {
+                lv_obj_add_flag(cp_thumb_img_, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+        if (cp_name_lbl_) lv_label_set_text(cp_name_lbl_, it.name.c_str());
+        if (cp_price_lbl_) {
+            if (it.rocket) lv_label_set_text_fmt(cp_price_lbl_, "%s · 로켓", it.price.c_str());
+            else lv_label_set_text(cp_price_lbl_, it.price.c_str());
+        }
+        if (cp_qty_lbl_) lv_label_set_text_fmt(cp_qty_lbl_, "%d개", cp_qty_);
+        if (cp_more_btn_) {
+            if (cp_total_items_ > 3) lv_obj_remove_flag(cp_more_btn_, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(cp_more_btn_, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (cp_toast_lbl_) {
+            if (cp_toast_msg_.empty()) {
+                lv_obj_add_flag(cp_toast_lbl_, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_label_set_text(cp_toast_lbl_, cp_toast_msg_.c_str());
+                lv_obj_remove_flag(cp_toast_lbl_, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+    }
+
+    static void CoupangFetchTask(void* arg) {
+        auto* req = static_cast<CpFetchReq*>(arg);
+        auto* self = req->self;
+        std::string url = req->url;
+        bool load_thumbs = req->load_thumbs;
+        delete req;
+
+        std::string body = HttpGetString(url, 15000);
+        std::vector<CpProduct> parsed_items;
+        std::vector<CpCartItem> parsed_cart;
+        std::string cart_total;
+        std::string mode;
+        std::string msg;
+        int offset = 0;
+        int total_items = 0;
+
+        if (!body.empty()) {
+            cJSON* root = cJSON_Parse(body.c_str());
+            if (root) {
+                auto gstr = [&](cJSON* obj, const char* k) -> std::string {
+                    cJSON* v = cJSON_GetObjectItem(obj, k);
+                    return (cJSON_IsString(v) && v->valuestring) ? std::string(v->valuestring) : std::string();
+                };
+                auto gint = [&](cJSON* obj, const char* k, int def_v = 0) -> int {
+                    cJSON* v = cJSON_GetObjectItem(obj, k);
+                    return cJSON_IsNumber(v) ? v->valueint : def_v;
+                };
+                mode = gstr(root, "mode");
+                msg = gstr(root, "message");
+                cart_total = gstr(root, "cart_total");
+                offset = gint(root, "offset", 0);
+                total_items = gint(root, "total_items", 0);
+
+                cJSON* arr = cJSON_GetObjectItem(root, "items");
+                if (cJSON_IsArray(arr)) {
+                    int n = cJSON_GetArraySize(arr);
+                    for (int i = 0; i < n && i < 3; ++i) {
+                        cJSON* it = cJSON_GetArrayItem(arr, i);
+                        if (!cJSON_IsObject(it)) continue;
+                        CpProduct p;
+                        p.name = gstr(it, "name");
+                        p.price = gstr(it, "price");
+                        cJSON* rk = cJSON_GetObjectItem(it, "rocket");
+                        p.rocket = cJSON_IsTrue(rk);
+                        parsed_items.push_back(std::move(p));
+                    }
+                }
+                cJSON* carr = cJSON_GetObjectItem(root, "cart_items");
+                if (cJSON_IsArray(carr)) {
+                    int n = cJSON_GetArraySize(carr);
+                    for (int i = 0; i < n && i < 18; ++i) {
+                        cJSON* ci = cJSON_GetArrayItem(carr, i);
+                        if (!cJSON_IsObject(ci)) continue;
+                        CpCartItem c;
+                        c.name = gstr(ci, "name");
+                        c.price = gstr(ci, "price");
+                        c.qty = gint(ci, "qty", 1);
+                        parsed_cart.push_back(std::move(c));
+                    }
+                }
+                cJSON_Delete(root);
+            }
+        }
+
+        bool enter_cart = (mode == "cart");
+        int thumb_cnt = static_cast<int>(parsed_items.size());
+
+        // Immediately show text & layout (<30ms!)
+        Application::GetInstance().Schedule([self, parsed_items, parsed_cart, cart_total, offset, total_items, enter_cart, msg, load_thumbs]() {
+            DisplayLockGuard lock(self);
+            self->cp_items_ = parsed_items;
+            self->cp_cart_items_ = parsed_cart;
+            self->cp_cart_total_ = cart_total;
+            self->cp_offset_ = offset;
+            self->cp_total_items_ = total_items;
+            self->cp_slot_ = 0;
+            self->cp_qty_ = 1;
+            self->cp_in_cart_ = enter_cart;
+            self->cp_toast_msg_ = (enter_cart || msg.empty()) ? "" : msg;
+            if (load_thumbs) {
+                for (int i = 0; i < 3; ++i) self->cp_thumb_ready_[i] = false;
+            }
+            self->UpdateCoupangUI();
+        });
+
+        // Pre-cache all 3 tiny 140x140 thumbnails (39KB each) into PSRAM so swiping is 0ms!
+        if (load_thumbs && !enter_cart && self->cp_thumb_tmp_ != nullptr) {
+            for (int s = 0; s < thumb_cnt && s < 3; ++s) {
+                if (self->cp_thumb_buf_[s] == nullptr) continue;
+                char turl[128];
+                snprintf(turl, sizeof(turl), "%s/api/coupang/thumb?slot=%d", CARD_SERVER_BASE, s);
+                if (FetchCardBinary(turl, self->cp_thumb_tmp_, kCpThumbBytes)) {
+                    DisplayLockGuard lock(self);
+                    memcpy(self->cp_thumb_buf_[s], self->cp_thumb_tmp_, kCpThumbBytes);
+                    self->cp_thumb_ready_[s] = true;
+                    if (self->active_app_ == kAppCoupang && !self->cp_in_cart_ && self->cp_slot_ == s) {
+                        self->UpdateCoupangUI();
+                    }
+                }
+            }
+        }
+
+        self->cp_busy_.store(false);
+        Application::GetInstance().Schedule([self]() {
+            DisplayLockGuard lock(self);
+            if (self->active_app_ == kAppCoupang) {
+                self->UpdateCoupangUI();
+            }
+        });
+        vTaskDelete(nullptr);
+    }
+
+    void RequestCoupangState(int offset_override = -1, bool fetch_live_cart = false) {
+        bool expected = false;
+        if (!cp_busy_.compare_exchange_strong(expected, true)) return;
+
+        std::string url;
+        if (fetch_live_cart) {
+            cp_in_cart_ = true;
+            url = std::string(CARD_SERVER_BASE) + "/api/coupang/cart";
+        } else if (offset_override >= 0) {
+            cp_in_cart_ = false;
+            cp_toast_msg_ = "다음 3개 불러오는 중...";
+            char buf[128];
+            snprintf(buf, sizeof(buf), "%s/api/coupang/state?offset=%d", CARD_SERVER_BASE, offset_override);
+            url = buf;
+        } else {
+            url = std::string(CARD_SERVER_BASE) + "/api/coupang/state";
+        }
+        UpdateCoupangUI();
+
+        auto* req = new CpFetchReq{this, url, !fetch_live_cart};
+        if (xTaskCreate(CoupangFetchTask, "cp_fetch", 6144, req, 2, nullptr) != pdPASS) {
+            delete req;
+            cp_busy_.store(false);
+        }
+    }
+
+    static void CoupangAddTask(void* arg) {
+        auto* req = static_cast<CpAddReq*>(arg);
+        auto* self = req->self;
+        int slot = req->slot;
+        int qty = req->qty;
+        delete req;
+
+        char url[128];
+        snprintf(url, sizeof(url), "%s/api/coupang/add?slot=%d&qty=%d", CARD_SERVER_BASE, slot, qty);
+        std::string body = HttpGetString(url, 22000);
+        bool ok = false;
+        std::string msg = "담기 실패 · 크롬 확인";
+        if (!body.empty()) {
+            cJSON* root = cJSON_Parse(body.c_str());
+            if (root) {
+                ok = cJSON_IsTrue(cJSON_GetObjectItem(root, "ok"));
+                cJSON* m = cJSON_GetObjectItem(root, "message");
+                if (cJSON_IsString(m) && m->valuestring) msg = m->valuestring;
+                cJSON_Delete(root);
+            }
+        }
+
+        self->cp_busy_.store(false);
+        Application::GetInstance().Schedule([self, ok, msg]() {
+            DisplayLockGuard lock(self);
+            self->cp_toast_msg_ = msg;
+            PlaySfxAsync(ok ? kSfxBubbleDoneView() : kSfxClickOffView());
+            if (self->active_app_ == kAppCoupang) {
+                self->UpdateCoupangUI();
+            }
+        });
+        vTaskDelete(nullptr);
+    }
+
+    void RequestCoupangAddCurrent() {
+        if (cp_items_.empty()) return;
+        bool expected = false;
+        if (!cp_busy_.compare_exchange_strong(expected, true)) return;
+        cp_toast_msg_ = "장바구니에 담는 중...";
+        UpdateCoupangUI();
+        PlaySfxAsync(kSfxClickOnView());
+
+        auto* req = new CpAddReq{this, cp_slot_, cp_qty_};
+        if (xTaskCreate(CoupangAddTask, "cp_add", 6144, req, 2, nullptr) != pdPASS) {
+            delete req;
+            cp_busy_.store(false);
+        }
+    }
+
+    void CoupangSwipeNext() {
+        if (cp_in_cart_) {
+            int pages = std::max(1, (static_cast<int>(cp_cart_items_.size()) + 2) / 3);
+            if (pages > 1) {
+                cp_cart_page_ = (cp_cart_page_ + 1) % pages;
+                PlaySfxAsync(kSfxDialTickView());
+                UpdateCoupangUI();
+            }
+            return;
+        }
+        int cnt = static_cast<int>(cp_items_.size());
+        if (cnt <= 0) return;
+        if (cp_slot_ + 1 < cnt) {
+            cp_slot_++;
+            cp_qty_ = 1;
+            cp_toast_msg_.clear();
+            PlaySfxAsync(kSfxDialTickView());
+            UpdateCoupangUI();
+        } else if (cp_total_items_ > 3) {
+            int next_off = cp_offset_ + 3;
+            if (next_off >= cp_total_items_) next_off = 0;
+            PlaySfxAsync(kSfxClickOnView());
+            RequestCoupangState(next_off, false);
+        } else {
+            cp_slot_ = 0;
+            cp_qty_ = 1;
+            cp_toast_msg_.clear();
+            PlaySfxAsync(kSfxDialTickView());
+            UpdateCoupangUI();
+        }
+    }
+
+    void CoupangSwipePrev() {
+        if (cp_in_cart_) {
+            int pages = std::max(1, (static_cast<int>(cp_cart_items_.size()) + 2) / 3);
+            if (pages > 1) {
+                cp_cart_page_ = (cp_cart_page_ - 1 + pages) % pages;
+                PlaySfxAsync(kSfxDialTickView());
+                UpdateCoupangUI();
+            }
+            return;
+        }
+        int cnt = static_cast<int>(cp_items_.size());
+        if (cnt <= 0) return;
+        if (cp_slot_ > 0) {
+            cp_slot_--;
+            cp_qty_ = 1;
+            cp_toast_msg_.clear();
+            PlaySfxAsync(kSfxDialTickView());
+            UpdateCoupangUI();
+        } else if (cp_total_items_ > 3) {
+            int prev_off = cp_offset_ - 3;
+            if (prev_off < 0) prev_off = ((cp_total_items_ - 1) / 3) * 3;
+            PlaySfxAsync(kSfxClickOnView());
+            RequestCoupangState(prev_off, false);
+        } else {
+            cp_slot_ = cnt - 1;
+            cp_qty_ = 1;
+            cp_toast_msg_.clear();
+            PlaySfxAsync(kSfxDialTickView());
+            UpdateCoupangUI();
         }
     }
 
@@ -1240,7 +1693,7 @@ private:
             lv_obj_t* views[] = {
                 app_weather_view_, app_schedule_view_, app_alarm_view_, app_timer_view_,
                 app_calc_view_, app_crosshair_view_, app_fidget_view_, app_settings_view_,
-                app_wifi_view_,
+                app_wifi_view_, app_coupang_view_,
             };
             for (lv_obj_t* v : views) {
                 if (!v) continue;
@@ -1292,6 +1745,14 @@ private:
                     StartWifiScan();
                 }
                 break;
+            case kAppCoupang:
+                show_only(app_coupang_view_);
+                cp_toast_msg_.clear();
+                UpdateCoupangUI();
+                if (trigger_fetch) {
+                    RequestCoupangState(-1, false);
+                }
+                break;
             default:
                 active_app_ = kAppNone;
                 break;
@@ -1310,6 +1771,16 @@ private:
         }
         if (IsCardOpen()) {
             HideCard();
+            SyncVisibleLayers();
+            return;
+        }
+        if (active_app_ == kAppCoupang) {
+            if (cp_in_cart_ && !cp_items_.empty()) {
+                cp_in_cart_ = false;
+                UpdateCoupangUI();
+                return;
+            }
+            active_app_ = kAppNone;
             SyncVisibleLayers();
             return;
         }
@@ -2079,7 +2550,7 @@ private:
                     self->GoToTopPage(kPageHome);
                     self->TriggerNativeReaction("winking", kSfxNoseView());
                 } else if (id == -2) {
-                    self->ShowCardByName("coupang");
+                    self->OpenApp(kAppCoupang, true);
                 } else {
                     self->OpenApp(static_cast<NativeApp>(id));
                 }
@@ -2720,7 +3191,202 @@ private:
         app_wifi_view_ = make_view(0x060B18);
         BuildWifiManagerView(app_wifi_view_);
 
+        // ---- 10. Native 0ms Minimalist Coupang App ----
+        app_coupang_view_ = make_view(0x000000);
+        BuildCoupangView(app_coupang_view_);
+
         lv_obj_add_flag(app_panel_, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    void BuildCoupangView(lv_obj_t* parent) {
+        // Allocate 3 tiny 140x140 thumbnail buffers + 1 staging buffer in PSRAM (~156KB total)
+        cp_thumb_tmp_ = static_cast<uint8_t*>(heap_caps_malloc(kCpThumbBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        for (int i = 0; i < 3; ++i) {
+            cp_thumb_buf_[i] = static_cast<uint8_t*>(heap_caps_malloc(kCpThumbBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (cp_thumb_buf_[i]) memset(cp_thumb_buf_[i], 0xFF, kCpThumbBytes);
+            cp_thumb_dsc_[i].header.magic = LV_IMAGE_HEADER_MAGIC;
+            cp_thumb_dsc_[i].header.cf = LV_COLOR_FORMAT_RGB565;
+            cp_thumb_dsc_[i].header.flags = 0;
+            cp_thumb_dsc_[i].header.w = kCpThumbW;
+            cp_thumb_dsc_[i].header.h = kCpThumbH;
+            cp_thumb_dsc_[i].header.stride = kCpThumbW * 2;
+            cp_thumb_dsc_[i].data_size = kCpThumbBytes;
+            cp_thumb_dsc_[i].data = cp_thumb_buf_[i];
+        }
+
+        // ---- Sub-View 0: Minimalist Product Browse ----
+        cp_browse_box_ = lv_obj_create(parent);
+        MakeFullscreenPanel(cp_browse_box_, 0x000000);
+
+        cp_hdr_lbl_ = lv_label_create(cp_browse_box_);
+        lv_label_set_text(cp_hdr_lbl_, "COUPANG");
+        lv_obj_set_style_text_color(cp_hdr_lbl_, lv_color_hex(0x94A3B8), 0);
+        lv_obj_align(cp_hdr_lbl_, LV_ALIGN_TOP_MID, 0, 22);
+
+        // Clean white rounded product thumbnail card
+        cp_thumb_card_ = lv_obj_create(cp_browse_box_);
+        lv_obj_set_size(cp_thumb_card_, 152, 152);
+        lv_obj_set_style_radius(cp_thumb_card_, 24, 0);
+        lv_obj_set_style_bg_color(cp_thumb_card_, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(cp_thumb_card_, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(cp_thumb_card_, 3, 0);
+        lv_obj_set_style_border_color(cp_thumb_card_, lv_color_hex(0x38BDF8), 0);
+        lv_obj_set_style_pad_all(cp_thumb_card_, 0, 0);
+        lv_obj_remove_flag(cp_thumb_card_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(cp_thumb_card_, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        lv_obj_align(cp_thumb_card_, LV_ALIGN_TOP_MID, 0, 58);
+
+        cp_thumb_img_ = lv_image_create(cp_thumb_card_);
+        lv_obj_set_size(cp_thumb_img_, kCpThumbW, kCpThumbH);
+        lv_obj_center(cp_thumb_img_);
+        lv_obj_remove_flag(cp_thumb_img_, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(cp_thumb_img_, LV_OBJ_FLAG_HIDDEN);
+
+        // Minimal subtle < / > tap buttons beside thumbnail (swipe also works anywhere!)
+        lv_obj_t* l_btn = CreateRoundToggle(cp_browse_box_, "<", 48, 0x0F172A, 0x334155, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            if (esp_timer_get_time() - self->last_gesture_us_ < 220000) return;
+            self->CoupangSwipePrev();
+        }, this);
+        lv_obj_align(l_btn, LV_ALIGN_TOP_MID, -138, 110);
+
+        lv_obj_t* r_btn = CreateRoundToggle(cp_browse_box_, ">", 48, 0x0F172A, 0x334155, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            if (esp_timer_get_time() - self->last_gesture_us_ < 220000) return;
+            self->CoupangSwipeNext();
+        }, this);
+        lv_obj_align(r_btn, LV_ALIGN_TOP_MID, 138, 110);
+
+        cp_name_lbl_ = lv_label_create(cp_browse_box_);
+        lv_obj_set_width(cp_name_lbl_, 336);
+        lv_obj_set_style_max_height(cp_name_lbl_, 64, 0);
+        lv_label_set_long_mode(cp_name_lbl_, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_align(cp_name_lbl_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_color(cp_name_lbl_, lv_color_hex(0xF8FAFC), 0);
+        lv_obj_align(cp_name_lbl_, LV_ALIGN_TOP_MID, 0, 218);
+
+        cp_price_lbl_ = lv_label_create(cp_browse_box_);
+        lv_obj_set_style_text_color(cp_price_lbl_, lv_color_hex(0xFBBF24), 0);
+        lv_obj_align(cp_price_lbl_, LV_ALIGN_TOP_MID, 0, 282);
+
+        // Compact 0ms Quantity Bar (-  1개  +)
+        lv_obj_t* q_dn = CreatePillBtn(cp_browse_box_, "-", 54, 38, 0x1E293B, 0x475569, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            if (self->cp_qty_ > 1) {
+                self->cp_qty_--;
+                PlaySfxAsync(kSfxDialTickView());
+                self->UpdateCoupangUI();
+            }
+        }, this);
+        lv_obj_align(q_dn, LV_ALIGN_TOP_MID, -74, 318);
+
+        cp_qty_lbl_ = lv_label_create(cp_browse_box_);
+        lv_label_set_text(cp_qty_lbl_, "1개");
+        lv_obj_set_style_text_color(cp_qty_lbl_, lv_color_hex(0x7DD3FC), 0);
+        lv_obj_align(cp_qty_lbl_, LV_ALIGN_TOP_MID, 0, 322);
+
+        lv_obj_t* q_up = CreatePillBtn(cp_browse_box_, "+", 54, 38, 0x1E293B, 0x475569, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            if (self->cp_qty_ < 20) {
+                self->cp_qty_++;
+                PlaySfxAsync(kSfxDialTickView());
+                self->UpdateCoupangUI();
+            }
+        }, this);
+        lv_obj_align(q_up, LV_ALIGN_TOP_MID, 74, 318);
+
+        // Bottom Minimal Action Row: [장바구니]  [담기]  [다음3]
+        lv_obj_t* cart_btn = CreatePillBtn(cp_browse_box_, "카트", 78, 44, 0x064E3B, 0x34D399, [](lv_event_t* e) {
+            PlaySfxAsync(kSfxClickOnView());
+            static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->RequestCoupangState(-1, true);
+        }, this);
+        lv_obj_align(cart_btn, LV_ALIGN_TOP_MID, -94, 368);
+
+        lv_obj_t* add_btn = CreatePillBtn(cp_browse_box_, "담기", 96, 44, 0x0284C7, 0x7DD3FC, [](lv_event_t* e) {
+            static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->RequestCoupangAddCurrent();
+        }, this);
+        lv_obj_align(add_btn, LV_ALIGN_TOP_MID, 0, 368);
+
+        cp_more_btn_ = CreatePillBtn(cp_browse_box_, "다음3", 78, 44, 0x3B1E6E, 0xA78BFA, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            if (self->cp_total_items_ <= 3) return;
+            int next_off = self->cp_offset_ + 3;
+            if (next_off >= self->cp_total_items_) next_off = 0;
+            PlaySfxAsync(kSfxClickOnView());
+            self->RequestCoupangState(next_off, false);
+        }, this);
+        lv_obj_align(cp_more_btn_, LV_ALIGN_TOP_MID, 94, 368);
+
+        // Floating minimal status pill (hidden until adding / loaded)
+        cp_toast_lbl_ = lv_label_create(cp_browse_box_);
+        lv_obj_set_style_bg_color(cp_toast_lbl_, lv_color_hex(0x064E3B), 0);
+        lv_obj_set_style_bg_opa(cp_toast_lbl_, LV_OPA_90, 0);
+        lv_obj_set_style_radius(cp_toast_lbl_, 14, 0);
+        lv_obj_set_style_pad_hor(cp_toast_lbl_, 14, 0);
+        lv_obj_set_style_pad_ver(cp_toast_lbl_, 6, 0);
+        lv_obj_set_style_text_color(cp_toast_lbl_, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_align(cp_toast_lbl_, LV_ALIGN_TOP_MID, 0, 114);
+        lv_obj_add_flag(cp_toast_lbl_, LV_OBJ_FLAG_HIDDEN);
+
+        // ---- Sub-View 1: Minimalist Cart List ----
+        cp_cart_box_ = lv_obj_create(parent);
+        MakeFullscreenPanel(cp_cart_box_, 0x000000);
+        lv_obj_add_flag(cp_cart_box_, LV_OBJ_FLAG_HIDDEN);
+
+        cp_cart_hdr_lbl_ = lv_label_create(cp_cart_box_);
+        lv_label_set_text(cp_cart_hdr_lbl_, "쿠팡 장바구니");
+        lv_obj_set_style_text_color(cp_cart_hdr_lbl_, lv_color_hex(0x4ADE80), 0);
+        lv_obj_align(cp_cart_hdr_lbl_, LV_ALIGN_TOP_MID, 0, 24);
+
+        cp_cart_sub_lbl_ = lv_label_create(cp_cart_box_);
+        lv_label_set_text(cp_cart_sub_lbl_, "");
+        lv_obj_set_style_text_color(cp_cart_sub_lbl_, lv_color_hex(0xFBBF24), 0);
+        lv_obj_align(cp_cart_sub_lbl_, LV_ALIGN_TOP_MID, 0, 56);
+
+        for (int i = 0; i < 3; ++i) {
+            lv_obj_t* box = lv_obj_create(cp_cart_box_);
+            lv_obj_set_size(box, 340, 74);
+            lv_obj_set_style_radius(box, 16, 0);
+            lv_obj_set_style_bg_color(box, lv_color_hex(0x0F172A), 0);
+            lv_obj_set_style_border_width(box, 1, 0);
+            lv_obj_set_style_border_color(box, lv_color_hex(0x334155), 0);
+            lv_obj_set_style_pad_all(box, 8, 0);
+            lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_add_flag(box, LV_OBJ_FLAG_GESTURE_BUBBLE);
+            lv_obj_align(box, LV_ALIGN_TOP_MID, 0, 94 + i * 84);
+
+            lv_obj_t* nm = lv_label_create(box);
+            lv_obj_set_width(nm, 316);
+            lv_label_set_long_mode(nm, LV_LABEL_LONG_DOT);
+            lv_obj_set_style_text_color(nm, lv_color_hex(0xFFFFFF), 0);
+            lv_obj_align(nm, LV_ALIGN_TOP_LEFT, 4, 0);
+
+            lv_obj_t* mt = lv_label_create(box);
+            lv_obj_set_style_text_color(mt, lv_color_hex(0x7DD3FC), 0);
+            lv_obj_align(mt, LV_ALIGN_BOTTOM_LEFT, 4, 0);
+
+            cp_cart_row_boxes_[i] = box;
+            cp_cart_row_name_[i] = nm;
+            cp_cart_row_meta_[i] = mt;
+        }
+
+        lv_obj_t* cp_prev = CreatePillBtn(cp_cart_box_, "<", 56, 44, 0x1E293B, 0x475569, [](lv_event_t* e) {
+            static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->CoupangSwipePrev();
+        }, this);
+        lv_obj_align(cp_prev, LV_ALIGN_TOP_MID, -104, 360);
+
+        lv_obj_t* cp_back = CreatePillBtn(cp_cart_box_, "상품목록", 132, 44, 0x0C3559, 0x38BDF8, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            PlaySfxAsync(kSfxClickOffView());
+            self->cp_in_cart_ = false;
+            self->UpdateCoupangUI();
+        }, this);
+        lv_obj_align(cp_back, LV_ALIGN_TOP_MID, 0, 360);
+
+        lv_obj_t* cp_next = CreatePillBtn(cp_cart_box_, ">", 56, 44, 0x1E293B, 0x475569, [](lv_event_t* e) {
+            static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->CoupangSwipeNext();
+        }, this);
+        lv_obj_align(cp_next, LV_ALIGN_TOP_MID, 104, 360);
     }
 
     void BuildWifiManagerView(lv_obj_t* parent) {
@@ -3135,6 +3801,15 @@ private:
                     lv_indev_wait_release(indev);
                     self->SwitchFidgetToy(static_cast<int>(self->fidget_toy_) - 1, true);
                 }
+            } else if (self->active_app_ == kAppCoupang) {
+                // Inside Native Coupang App: 0ms Left/Right swipe switches products / cart pages!
+                if (dir == LV_DIR_LEFT) {
+                    lv_indev_wait_release(indev);
+                    self->CoupangSwipeNext();
+                } else if (dir == LV_DIR_RIGHT) {
+                    lv_indev_wait_release(indev);
+                    self->CoupangSwipePrev();
+                }
             } else if (self->active_app_ == kAppNone) {
                 if (dir == LV_DIR_LEFT) {
                     lv_indev_wait_release(indev);
@@ -3282,6 +3957,11 @@ public:
             DisplayLockGuard lock(this);
             OpenApp(kAppWifi, true);
             return "Wi-Fi 및 OTA 설정 화면을 열었습니다.";
+        }
+        if (name == "coupang") {
+            DisplayLockGuard lock(this);
+            OpenApp(kAppCoupang, true);
+            return "쿠팡 화면을 열었습니다.";
         }
 
         // Fallback: PC rendered card (e.g. coupang product images)
