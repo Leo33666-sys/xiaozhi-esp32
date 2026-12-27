@@ -417,6 +417,13 @@ private:
     static constexpr size_t kCpThumbBytes = kCpThumbW * kCpThumbH * 2;
     static constexpr int kCpMaxThumbs = 15;
     static constexpr int kCpCartPerPage = 2;
+    static constexpr int kCpQrSize = 216;
+    static constexpr size_t kCpQrBytes = kCpQrSize * kCpQrSize * 2;
+    struct CpQrReq {
+        CustomLcdDisplay* self;
+        int idx;
+        bool send_tg;
+    };
     struct CpProduct {
         std::string name;
         std::string price;
@@ -453,9 +460,21 @@ private:
     lv_obj_t* cp_qty_lbl_ = nullptr;
     lv_obj_t* cp_cart_btn_ = nullptr;
     lv_obj_t* cp_add_btn_ = nullptr;
-    lv_obj_t* cp_naver_hint_lbl_ = nullptr;
+    lv_obj_t* cp_phone_btn_ = nullptr;
+    lv_obj_t* cp_naver_phone_btn_ = nullptr;
     lv_obj_t* cp_toast_lbl_ = nullptr;
     std::string cp_source_ = "coupang";
+
+    lv_obj_t* cp_qr_box_ = nullptr;
+    lv_obj_t* cp_qr_hdr_lbl_ = nullptr;
+    lv_obj_t* cp_qr_img_ = nullptr;
+    lv_obj_t* cp_qr_name_lbl_ = nullptr;
+    uint8_t* cp_qr_buf_ = nullptr;
+    lv_image_dsc_t cp_qr_dsc_ = {};
+    bool cp_in_qr_ = false;
+    bool cp_qr_ready_ = false;
+    std::string cp_qr_status_;
+    std::string cp_qr_title_;
 
     lv_obj_t* cp_cart_box_ = nullptr;
     lv_obj_t* cp_cart_hdr_lbl_ = nullptr;
@@ -976,6 +995,30 @@ private:
 
     void UpdateCoupangUI() {
         if (!cp_browse_box_ || !cp_cart_box_) return;
+        if (cp_in_qr_ && cp_qr_box_) {
+            lv_obj_add_flag(cp_browse_box_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(cp_cart_box_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(cp_qr_box_, LV_OBJ_FLAG_HIDDEN);
+            if (cp_qr_hdr_lbl_) {
+                lv_label_set_text(cp_qr_hdr_lbl_, cp_qr_status_.empty() ? "폰으로 전송 · QR" : cp_qr_status_.c_str());
+                bool sent = (cp_qr_status_.find("완료") != std::string::npos);
+                lv_obj_set_style_text_color(cp_qr_hdr_lbl_, lv_color_hex(sent ? 0x4ADE80 : 0x38BDF8), 0);
+            }
+            if (cp_qr_name_lbl_) {
+                lv_label_set_text(cp_qr_name_lbl_, cp_qr_title_.c_str());
+            }
+            if (cp_qr_img_) {
+                if (cp_qr_ready_ && cp_qr_buf_) {
+                    lv_image_set_src(cp_qr_img_, &cp_qr_dsc_);
+                    lv_obj_remove_flag(cp_qr_img_, LV_OBJ_FLAG_HIDDEN);
+                    lv_obj_invalidate(cp_qr_img_);
+                } else {
+                    lv_obj_add_flag(cp_qr_img_, LV_OBJ_FLAG_HIDDEN);
+                }
+            }
+            return;
+        }
+        if (cp_qr_box_) lv_obj_add_flag(cp_qr_box_, LV_OBJ_FLAG_HIDDEN);
         if (cp_in_cart_) {
             lv_obj_add_flag(cp_browse_box_, LV_OBJ_FLAG_HIDDEN);
             lv_obj_remove_flag(cp_cart_box_, LV_OBJ_FLAG_HIDDEN);
@@ -1063,8 +1106,9 @@ private:
         set_vis(cp_qty_lbl_, !is_naver);
         set_vis(cp_cart_btn_, !is_naver);
         set_vis(cp_add_btn_, !is_naver);
+        set_vis(cp_phone_btn_, !is_naver);
         set_vis(cp_sub_lbl_, is_naver);
-        set_vis(cp_naver_hint_lbl_, is_naver);
+        set_vis(cp_naver_phone_btn_, is_naver);
 
         int cnt = static_cast<int>(cp_items_.size());
         if (cnt == 0) {
@@ -1323,6 +1367,97 @@ private:
             }
         });
         vTaskDelete(nullptr);
+    }
+
+    static void ProductQrTask(void* arg) {
+        auto* req = static_cast<CpQrReq*>(arg);
+        auto* self = req->self;
+        int idx = req->idx;
+        bool send_tg = req->send_tg;
+        delete req;
+
+        std::string hdr = "카메라로 스캔하세요";
+        std::string title;
+        bool tg_ok = false;
+
+        if (send_tg) {
+            char surl[128];
+            if (idx >= 0) snprintf(surl, sizeof(surl), "%s/api/product/send?idx=%d", CARD_SERVER_BASE, idx);
+            else snprintf(surl, sizeof(surl), "%s/api/product/send", CARD_SERVER_BASE);
+            std::string body = HttpGetString(surl, 10000);
+            if (!body.empty()) {
+                cJSON* root = cJSON_Parse(body.c_str());
+                if (root) {
+                    tg_ok = cJSON_IsTrue(cJSON_GetObjectItem(root, "ok"));
+                    cJSON* jmsg = cJSON_GetObjectItem(root, "message");
+                    cJSON* jnm = cJSON_GetObjectItem(root, "name");
+                    cJSON* jpr = cJSON_GetObjectItem(root, "price");
+                    if (tg_ok) hdr = "텔레그램 전송 완료!";
+                    else if (cJSON_IsString(jmsg) && jmsg->valuestring) hdr = "QR 스캔 · 텔레그램 대기";
+                    if (cJSON_IsString(jnm) && jnm->valuestring) {
+                        title = jnm->valuestring;
+                        if (cJSON_IsString(jpr) && jpr->valuestring && jpr->valuestring[0]) {
+                            title += " · ";
+                            title += jpr->valuestring;
+                        }
+                    }
+                    cJSON_Delete(root);
+                }
+            }
+        } else {
+            hdr = "폰 전송 · QR 스캔";
+        }
+
+        bool qr_ok = false;
+        if (self->cp_qr_buf_ != nullptr) {
+            char qurl[128];
+            if (idx >= 0) snprintf(qurl, sizeof(qurl), "%s/api/product/qr?idx=%d", CARD_SERVER_BASE, idx);
+            else snprintf(qurl, sizeof(qurl), "%s/api/product/qr", CARD_SERVER_BASE);
+            uint8_t* tmp = static_cast<uint8_t*>(heap_caps_malloc(kCpQrBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (tmp) {
+                if (FetchCardBinary(qurl, tmp, kCpQrBytes)) {
+                    DisplayLockGuard lock(self);
+                    memcpy(self->cp_qr_buf_, tmp, kCpQrBytes);
+                    qr_ok = true;
+                }
+                heap_caps_free(tmp);
+            }
+        }
+
+        self->cp_busy_.store(false);
+        Application::GetInstance().Schedule([self, hdr, title, qr_ok, tg_ok]() {
+            DisplayLockGuard lock(self);
+            self->cp_qr_status_ = hdr;
+            if (!title.empty()) self->cp_qr_title_ = title;
+            self->cp_qr_ready_ = qr_ok;
+            PlaySfxAsync(tg_ok ? kSfxBubbleDoneView() : kSfxClickOnView());
+            if (self->active_app_ == kAppCoupang) {
+                self->UpdateCoupangUI();
+            }
+        });
+        vTaskDelete(nullptr);
+    }
+
+    void RequestProductSendAndQr(int idx, bool send_tg = true) {
+        bool expected = false;
+        if (!cp_busy_.compare_exchange_strong(expected, true)) return;
+
+        cp_in_qr_ = true;
+        cp_in_cart_ = false;
+        cp_qr_ready_ = false;
+        cp_qr_status_ = send_tg ? "폰으로 전송 중..." : "QR 불러오는 중...";
+        if (idx >= 0 && idx < static_cast<int>(cp_items_.size())) {
+            cp_qr_title_ = cp_items_[idx].name + " · " + cp_items_[idx].price;
+        } else {
+            cp_qr_title_.clear();
+        }
+        UpdateCoupangUI();
+
+        auto* req = new CpQrReq{this, idx, send_tg};
+        if (xTaskCreate(ProductQrTask, "cp_qr", 6144, req, 2, nullptr) != pdPASS) {
+            delete req;
+            cp_busy_.store(false);
+        }
     }
 
     void RequestCoupangAddCurrent() {
@@ -1962,6 +2097,7 @@ private:
             case kAppCoupang:
                 show_only(app_coupang_view_);
                 cp_toast_msg_.clear();
+                cp_in_qr_ = false;
                 UpdateCoupangUI();
                 if (trigger_fetch) {
                     RequestCoupangState(false);
@@ -1989,6 +2125,11 @@ private:
             return;
         }
         if (active_app_ == kAppCoupang) {
+            if (cp_in_qr_) {
+                cp_in_qr_ = false;
+                UpdateCoupangUI();
+                return;
+            }
             if (cp_in_cart_ && !cp_items_.empty()) {
                 cp_in_cart_ = false;
                 UpdateCoupangUI();
@@ -4047,8 +4188,16 @@ private:
         lv_obj_set_style_border_color(cp_thumb_card_, lv_color_hex(0x38BDF8), 0);
         lv_obj_set_style_pad_all(cp_thumb_card_, 0, 0);
         lv_obj_remove_flag(cp_thumb_card_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(cp_thumb_card_, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_flag(cp_thumb_card_, LV_OBJ_FLAG_GESTURE_BUBBLE);
         lv_obj_align(cp_thumb_card_, LV_ALIGN_TOP_MID, 0, 58);
+        lv_obj_add_event_cb(cp_thumb_card_, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            if (esp_timer_get_time() - self->last_gesture_us_ < 250000) return;
+            if (!self->cp_items_.empty()) {
+                self->RequestProductSendAndQr(self->cp_slot_, true);
+            }
+        }, LV_EVENT_SHORT_CLICKED, this);
 
         cp_thumb_img_ = lv_image_create(cp_thumb_card_);
         lv_obj_set_size(cp_thumb_img_, kCpThumbW, kCpThumbH);
@@ -4090,11 +4239,14 @@ private:
         lv_obj_align(cp_sub_lbl_, LV_ALIGN_TOP_MID, 0, 326);
         lv_obj_add_flag(cp_sub_lbl_, LV_OBJ_FLAG_HIDDEN);
 
-        cp_naver_hint_lbl_ = lv_label_create(cp_browse_box_);
-        lv_label_set_text(cp_naver_hint_lbl_, "좌우 스와이프 · 상품 비교");
-        lv_obj_set_style_text_color(cp_naver_hint_lbl_, lv_color_hex(0x64748B), 0);
-        lv_obj_align(cp_naver_hint_lbl_, LV_ALIGN_TOP_MID, 0, 376);
-        lv_obj_add_flag(cp_naver_hint_lbl_, LV_OBJ_FLAG_HIDDEN);
+        cp_naver_phone_btn_ = CreatePillBtn(cp_browse_box_, "폰으로 보기 · QR", 224, 46, 0x059669, 0x34D399, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            if (!self->cp_items_.empty()) {
+                self->RequestProductSendAndQr(self->cp_slot_, true);
+            }
+        }, this);
+        lv_obj_align(cp_naver_phone_btn_, LV_ALIGN_TOP_MID, 0, 368);
+        lv_obj_add_flag(cp_naver_phone_btn_, LV_OBJ_FLAG_HIDDEN);
 
         cp_q_dn_btn_ = CreatePillBtn(cp_browse_box_, "-", 54, 38, 0x1E293B, 0x475569, [](lv_event_t* e) {
             auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
@@ -4121,17 +4273,25 @@ private:
         }, this);
         lv_obj_align(cp_q_up_btn_, LV_ALIGN_TOP_MID, 74, 318);
 
-        // Clean 2-button bottom bar: [장바구니]  [담기]
-        cp_cart_btn_ = CreatePillBtn(cp_browse_box_, "장바구니", 122, 46, 0x064E3B, 0x34D399, [](lv_event_t* e) {
+        // Clean 3-button bottom bar: [장바구니] [폰으로] [담기]
+        cp_cart_btn_ = CreatePillBtn(cp_browse_box_, "장바구니", 104, 46, 0x064E3B, 0x34D399, [](lv_event_t* e) {
             PlaySfxAsync(kSfxClickOnView());
             static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->RequestCoupangState(true);
         }, this);
-        lv_obj_align(cp_cart_btn_, LV_ALIGN_TOP_MID, -68, 368);
+        lv_obj_align(cp_cart_btn_, LV_ALIGN_TOP_MID, -104, 368);
 
-        cp_add_btn_ = CreatePillBtn(cp_browse_box_, "담기", 122, 46, 0x0284C7, 0x7DD3FC, [](lv_event_t* e) {
+        cp_phone_btn_ = CreatePillBtn(cp_browse_box_, "폰으로", 94, 46, 0x4C1D95, 0xC084FC, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            if (!self->cp_items_.empty()) {
+                self->RequestProductSendAndQr(self->cp_slot_, true);
+            }
+        }, this);
+        lv_obj_align(cp_phone_btn_, LV_ALIGN_TOP_MID, 0, 368);
+
+        cp_add_btn_ = CreatePillBtn(cp_browse_box_, "담기", 94, 46, 0x0284C7, 0x7DD3FC, [](lv_event_t* e) {
             static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->RequestCoupangAddCurrent();
         }, this);
-        lv_obj_align(cp_add_btn_, LV_ALIGN_TOP_MID, 68, 368);
+        lv_obj_align(cp_add_btn_, LV_ALIGN_TOP_MID, 102, 368);
 
         cp_toast_lbl_ = lv_label_create(cp_browse_box_);
         lv_obj_set_style_bg_color(cp_toast_lbl_, lv_color_hex(0x064E3B), 0);
@@ -4260,6 +4420,59 @@ private:
             static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->CoupangSwipeNext();
         }, this);
         lv_obj_align(cp_next, LV_ALIGN_TOP_MID, 104, 356);
+
+        // ---- Sub-View 2: Phone Send + High-Contrast 216x216 QR Code ----
+        cp_qr_buf_ = static_cast<uint8_t*>(heap_caps_malloc(kCpQrBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (cp_qr_buf_) memset(cp_qr_buf_, 0xFF, kCpQrBytes);
+        cp_qr_dsc_.header.magic = LV_IMAGE_HEADER_MAGIC;
+        cp_qr_dsc_.header.cf = LV_COLOR_FORMAT_RGB565;
+        cp_qr_dsc_.header.flags = 0;
+        cp_qr_dsc_.header.w = kCpQrSize;
+        cp_qr_dsc_.header.h = kCpQrSize;
+        cp_qr_dsc_.header.stride = kCpQrSize * 2;
+        cp_qr_dsc_.data_size = kCpQrBytes;
+        cp_qr_dsc_.data = cp_qr_buf_;
+
+        cp_qr_box_ = lv_obj_create(parent);
+        MakeFullscreenPanel(cp_qr_box_, 0x050810);
+        lv_obj_add_flag(cp_qr_box_, LV_OBJ_FLAG_HIDDEN);
+
+        cp_qr_hdr_lbl_ = lv_label_create(cp_qr_box_);
+        lv_label_set_text(cp_qr_hdr_lbl_, "폰으로 전송 · QR");
+        lv_obj_set_style_text_color(cp_qr_hdr_lbl_, lv_color_hex(0x4ADE80), 0);
+        lv_obj_align(cp_qr_hdr_lbl_, LV_ALIGN_TOP_MID, 0, 22);
+
+        lv_obj_t* qr_card = lv_obj_create(cp_qr_box_);
+        lv_obj_set_size(qr_card, 232, 232);
+        lv_obj_set_style_radius(qr_card, 18, 0);
+        lv_obj_set_style_bg_color(qr_card, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(qr_card, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(qr_card, 0, 0);
+        lv_obj_set_style_pad_all(qr_card, 0, 0);
+        lv_obj_remove_flag(qr_card, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(qr_card, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        lv_obj_align(qr_card, LV_ALIGN_TOP_MID, 0, 62);
+
+        cp_qr_img_ = lv_image_create(qr_card);
+        lv_obj_set_size(cp_qr_img_, kCpQrSize, kCpQrSize);
+        lv_obj_center(cp_qr_img_);
+        lv_obj_remove_flag(cp_qr_img_, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(cp_qr_img_, LV_OBJ_FLAG_HIDDEN);
+
+        cp_qr_name_lbl_ = lv_label_create(cp_qr_box_);
+        lv_obj_set_width(cp_qr_name_lbl_, 324);
+        lv_label_set_long_mode(cp_qr_name_lbl_, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_align(cp_qr_name_lbl_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_color(cp_qr_name_lbl_, lv_color_hex(0xE2E8F0), 0);
+        lv_obj_align(cp_qr_name_lbl_, LV_ALIGN_TOP_MID, 0, 306);
+
+        lv_obj_t* qr_close = CreatePillBtn(cp_qr_box_, "닫기", 136, 46, 0x1E293B, 0x64748B, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            PlaySfxAsync(kSfxClickOffView());
+            self->cp_in_qr_ = false;
+            self->UpdateCoupangUI();
+        }, this);
+        lv_obj_align(qr_close, LV_ALIGN_TOP_MID, 0, 356);
     }
 
     void BuildWifiManagerView(lv_obj_t* parent) {
@@ -4911,6 +5124,12 @@ public:
             OpenApp(kAppWifi, true);
             return "Wi-Fi 및 OTA 설정 화면을 열었습니다.";
         }
+        if (name == "product_qr" || name == "qr") {
+            DisplayLockGuard lock(this);
+            OpenApp(kAppCoupang, false);
+            RequestProductSendAndQr(-1, false);
+            return "상품 QR 코드를 화면에 띄웠습니다.";
+        }
         if (name == "coupang" || name == "naver" || name == "naver_shopping" || name == "shopping") {
             DisplayLockGuard lock(this);
             OpenApp(kAppCoupang, true);
@@ -5257,7 +5476,7 @@ private:
             });
 
         mcp_server.AddTool("self.ui.show_card",
-            "Display a native app or PC card on the device (fidget, clock, apps, weather, weather_week, memo, schedule, alarm, timer, calc, crosshair, gravity, poke, settings, sleep, battery, wifi, coupang, naver).",
+            "Display a native app or PC card on the device (fidget, clock, apps, weather, weather_week, memo, schedule, alarm, timer, calc, crosshair, gravity, poke, settings, sleep, battery, wifi, coupang, naver, product_qr).",
             PropertyList({Property("name", kPropertyTypeString)}),
             [this](const PropertyList& properties) {
                 return display_->ShowCardByVoice(properties["name"].value<std::string>());
