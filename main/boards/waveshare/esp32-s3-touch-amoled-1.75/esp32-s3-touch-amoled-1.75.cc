@@ -114,6 +114,7 @@ public:
         kAppSettings = 8,
         kAppWifi = 9,
         kAppCoupang = 10,
+        kAppStock = 11,
     };
 
     enum FidgetToy {
@@ -193,6 +194,21 @@ private:
     lv_obj_t* app_settings_view_ = nullptr;
     lv_obj_t* app_wifi_view_ = nullptr;
     lv_obj_t* app_coupang_view_ = nullptr;
+    lv_obj_t* app_stock_view_ = nullptr;
+
+    // Stock Total Mini-App UI (Total KRW + Day Change only)
+    lv_obj_t* stock_card_ = nullptr;
+    lv_obj_t* stock_total_lbl_ = nullptr;
+    lv_obj_t* stock_diff_lbl_ = nullptr;
+    lv_obj_t* stock_meta_lbl_ = nullptr;
+    lv_obj_t* stock_times_lbl_ = nullptr;
+    int stock_count_ = 0;
+    int stock_up_ = 0;
+    std::string stock_total_ = "0원";
+    std::string stock_diff_ = "0원";
+    std::string stock_pct_ = "0.0%";
+    std::string stock_time_ = "--:--";
+    std::string stock_times_ = "08:55, 15:35";
 
     // Weather UI (0ms Today <-> 7-Day Weekly Forecast)
     struct WeatherDay {
@@ -782,6 +798,13 @@ private:
         std::string time_str;
         std::vector<WeatherDay> weekly;
         std::vector<MemoItem> memos;
+        int stock_count = 0;
+        int stock_up = 0;
+        std::string stock_total;
+        std::string stock_diff;
+        std::string stock_pct;
+        std::string stock_time;
+        std::string stock_times;
         bool ok = false;
     };
 
@@ -864,6 +887,23 @@ private:
                 if (!mi.text.empty()) out.memos.push_back(std::move(mi));
             }
         }
+        cJSON* pf = cJSON_GetObjectItem(root, "portfolio");
+        if (cJSON_IsObject(pf)) {
+            cJSON* jc = cJSON_GetObjectItem(pf, "count");
+            cJSON* ju = cJSON_GetObjectItem(pf, "up");
+            cJSON* jt = cJSON_GetObjectItem(pf, "total");
+            cJSON* jd = cJSON_GetObjectItem(pf, "diff");
+            cJSON* jp = cJSON_GetObjectItem(pf, "pct");
+            cJSON* jtm = cJSON_GetObjectItem(pf, "time");
+            cJSON* jtms = cJSON_GetObjectItem(pf, "times");
+            if (cJSON_IsNumber(jc)) out.stock_count = jc->valueint;
+            if (cJSON_IsNumber(ju)) out.stock_up = ju->valueint;
+            if (cJSON_IsString(jt) && jt->valuestring) out.stock_total = jt->valuestring;
+            if (cJSON_IsString(jd) && jd->valuestring) out.stock_diff = jd->valuestring;
+            if (cJSON_IsString(jp) && jp->valuestring) out.stock_pct = jp->valuestring;
+            if (cJSON_IsString(jtm) && jtm->valuestring) out.stock_time = jtm->valuestring;
+            if (cJSON_IsString(jtms) && jtms->valuestring) out.stock_times = jtms->valuestring;
+        }
         out.ok = !out.weather.empty() || !out.schedule.empty();
         cJSON_Delete(root);
         return out;
@@ -883,6 +923,13 @@ private:
             if (!s.weekly.empty()) weather_weekly_ = s.weekly;
             memos_ = s.memos;
             memo_del_confirm_idx_ = -1;
+            stock_count_ = s.stock_count;
+            stock_up_ = s.stock_up;
+            if (!s.stock_total.empty()) stock_total_ = s.stock_total;
+            if (!s.stock_diff.empty()) stock_diff_ = s.stock_diff;
+            if (!s.stock_pct.empty()) stock_pct_ = s.stock_pct;
+            if (!s.stock_time.empty()) stock_time_ = s.stock_time;
+            if (!s.stock_times.empty()) stock_times_ = s.stock_times;
         } else {
             if (weather_text_ == "날씨 불러오는 중...") {
                 weather_desc_ = "PC 연결 확인";
@@ -894,6 +941,7 @@ private:
         }
         UpdateWeatherUI();
         UpdateScheduleUI();
+        UpdateStockUI();
         UpdateClockUI();
     }
 
@@ -2041,7 +2089,7 @@ private:
             lv_obj_t* views[] = {
                 app_weather_view_, app_schedule_view_, app_alarm_view_, app_timer_view_,
                 app_calc_view_, app_crosshair_view_, app_fidget_view_, app_settings_view_,
-                app_wifi_view_, app_coupang_view_,
+                app_wifi_view_, app_coupang_view_, app_stock_view_,
             };
             for (lv_obj_t* v : views) {
                 if (!v) continue;
@@ -2102,6 +2150,11 @@ private:
                 if (trigger_fetch) {
                     RequestCoupangState(false);
                 }
+                break;
+            case kAppStock:
+                show_only(app_stock_view_);
+                UpdateStockUI();
+                if (trigger_fetch) RequestInfoRefresh(false);
                 break;
             default:
                 active_app_ = kAppNone;
@@ -2416,6 +2469,35 @@ private:
             }
         }
         if (schedule_body_lbl_) lv_label_set_text(schedule_body_lbl_, schedule_text_.c_str());
+    }
+
+    // ===== Stock Total Mini-App Update =====
+    void UpdateStockUI() {
+        uint32_t accent = (stock_up_ > 0) ? 0xFB7185 : ((stock_up_ < 0) ? 0x38BDF8 : 0x64748B);
+        if (stock_card_) {
+            lv_obj_set_style_border_color(stock_card_, lv_color_hex(accent), 0);
+        }
+        if (stock_count_ <= 0) {
+            if (stock_total_lbl_) lv_label_set_text(stock_total_lbl_, "종목 미등록");
+            if (stock_diff_lbl_) {
+                lv_label_set_text(stock_diff_lbl_, "텔레그램으로 종목을");
+                lv_obj_set_style_text_color(stock_diff_lbl_, lv_color_hex(0x94A3B8), 0);
+            }
+            if (stock_meta_lbl_) lv_label_set_text(stock_meta_lbl_, "알려주면 총액 표시!");
+        } else {
+            if (stock_total_lbl_) lv_label_set_text(stock_total_lbl_, stock_total_.c_str());
+            if (stock_diff_lbl_) {
+                lv_label_set_text_fmt(stock_diff_lbl_, "%s (%s)", stock_diff_.c_str(), stock_pct_.c_str());
+                lv_obj_set_style_text_color(stock_diff_lbl_, lv_color_hex(accent), 0);
+            }
+            if (stock_meta_lbl_) {
+                lv_label_set_text_fmt(stock_meta_lbl_, "%d종목 · %s 기준", stock_count_, stock_time_.c_str());
+            }
+        }
+        if (stock_times_lbl_) {
+            lv_label_set_text_fmt(stock_times_lbl_, "자동표시 %s",
+                                  stock_times_.empty() ? "08:55, 15:35" : stock_times_.c_str());
+        }
     }
 
     // ===== Alarm Update =====
@@ -3150,7 +3232,7 @@ private:
             {"계산기", 0x52360D, 0xFBBF24, kAppCalc},
             {"수평계", 0x0B3D4F, 0x5CE1FF, kAppCrosshair},
             {"피젯",   0x3A1D5C, 0xC084FC, kAppFidget},
-            {"톡톡",   0x591C43, 0xF472B6, -1},
+            {"주식",   0x3B1224, 0xFB7185, kAppStock},
             {"쇼핑",   0x0E3A5C, 0x60A5FA, -2},
         };
 
@@ -4147,9 +4229,54 @@ private:
         app_wifi_view_ = make_view(0x060B18);
         BuildWifiManagerView(app_wifi_view_);
 
-        // ---- 10. Native 0ms Minimalist Coupang App ----
+        // ---- 10. Native 0ms Minimalist Coupang / Naver Shopping App ----
         app_coupang_view_ = make_view(0x000000);
         BuildCoupangView(app_coupang_view_);
+
+        // ---- 11. Stock Total Asset Mini-App (Total KRW + Day Change only) ----
+        app_stock_view_ = make_view(0x050C14);
+        lv_obj_t* sthdr = lv_label_create(app_stock_view_);
+        lv_label_set_text(sthdr, "보유 자산 총액");
+        lv_obj_set_style_text_color(sthdr, lv_color_hex(0x94A3B8), 0);
+        lv_obj_align(sthdr, LV_ALIGN_TOP_MID, 0, 32);
+
+        stock_card_ = lv_obj_create(app_stock_view_);
+        lv_obj_set_size(stock_card_, 344, 178);
+        lv_obj_set_style_radius(stock_card_, 24, 0);
+        lv_obj_set_style_bg_color(stock_card_, lv_color_hex(0x0D1B2A), 0);
+        lv_obj_set_style_bg_opa(stock_card_, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(stock_card_, 3, 0);
+        lv_obj_set_style_border_color(stock_card_, lv_color_hex(0x64748B), 0);
+        lv_obj_set_style_pad_all(stock_card_, 10, 0);
+        lv_obj_remove_flag(stock_card_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(stock_card_, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        lv_obj_align(stock_card_, LV_ALIGN_TOP_MID, 0, 82);
+
+        stock_total_lbl_ = lv_label_create(stock_card_);
+        lv_label_set_text(stock_total_lbl_, "불러오는 중...");
+        lv_obj_set_style_text_color(stock_total_lbl_, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_align(stock_total_lbl_, LV_ALIGN_TOP_MID, 0, 14);
+
+        stock_diff_lbl_ = lv_label_create(stock_card_);
+        lv_label_set_text(stock_diff_lbl_, "");
+        lv_obj_set_style_text_color(stock_diff_lbl_, lv_color_hex(0x94A3B8), 0);
+        lv_obj_align(stock_diff_lbl_, LV_ALIGN_TOP_MID, 0, 68);
+
+        stock_meta_lbl_ = lv_label_create(stock_card_);
+        lv_label_set_text(stock_meta_lbl_, "");
+        lv_obj_set_style_text_color(stock_meta_lbl_, lv_color_hex(0x94A3B8), 0);
+        lv_obj_align(stock_meta_lbl_, LV_ALIGN_BOTTOM_MID, 0, -10);
+
+        stock_times_lbl_ = lv_label_create(app_stock_view_);
+        lv_label_set_text(stock_times_lbl_, "자동표시 08:55, 15:35");
+        lv_obj_set_style_text_color(stock_times_lbl_, lv_color_hex(0x64748B), 0);
+        lv_obj_align(stock_times_lbl_, LV_ALIGN_TOP_MID, 0, 276);
+
+        lv_obj_t* stref = CreatePillBtn(app_stock_view_, "새로고침", 156, 48, 0x1D4ED8, 0x60A5FA, [](lv_event_t* e) {
+            PlaySfxAsync(kSfxClickOnView());
+            static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->RequestInfoRefresh(true);
+        }, this);
+        lv_obj_align(stref, LV_ALIGN_TOP_MID, 0, 330);
 
         lv_obj_add_flag(app_panel_, LV_OBJ_FLAG_HIDDEN);
     }
@@ -5124,6 +5251,13 @@ public:
             OpenApp(kAppWifi, true);
             return "Wi-Fi 및 OTA 설정 화면을 열었습니다.";
         }
+        if (name == "stock" || name == "portfolio" || name == "asset") {
+            InfoSnapshot snap = FetchInfoSync(false);
+            DisplayLockGuard lock(this);
+            ApplyInfoSnapshot(snap);
+            OpenApp(kAppStock, false);
+            return "보유 자산 총액 화면을 열었습니다.";
+        }
         if (name == "product_qr" || name == "qr") {
             DisplayLockGuard lock(this);
             OpenApp(kAppCoupang, false);
@@ -5476,7 +5610,7 @@ private:
             });
 
         mcp_server.AddTool("self.ui.show_card",
-            "Display a native app or PC card on the device (fidget, clock, apps, weather, weather_week, memo, schedule, alarm, timer, calc, crosshair, gravity, poke, settings, sleep, battery, wifi, coupang, naver, product_qr).",
+            "Display a native app or PC card on the device (fidget, clock, apps, weather, weather_week, memo, schedule, alarm, timer, calc, crosshair, gravity, poke, settings, sleep, battery, wifi, coupang, naver, product_qr, stock).",
             PropertyList({Property("name", kPropertyTypeString)}),
             [this](const PropertyList& properties) {
                 return display_->ShowCardByVoice(properties["name"].value<std::string>());
