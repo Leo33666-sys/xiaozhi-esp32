@@ -2,6 +2,10 @@ name: Build My 1.75C
 
 on:
   workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'main/boards/waveshare/esp32-s3-touch-amoled-1.75/**'
 
 jobs:
   build:
