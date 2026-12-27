@@ -70,8 +70,13 @@ void PowerSaveTimer::ApplySettings() {
             return minutes == 0 ? -1 : minutes * 60;
         };
         // NVS keys are limited to 15 characters.
-        eff_sleep =
-            seconds_from_minutes(settings.GetInt("sleep_dim_min", -1), default_seconds_to_sleep_);
+        int dim_sec = settings.GetInt("sleep_dim_sec", -1);
+        if (dim_sec >= 0 && dim_sec <= 86400) {
+            eff_sleep = (dim_sec == 0) ? -1 : dim_sec;
+        } else {
+            eff_sleep =
+                seconds_from_minutes(settings.GetInt("sleep_dim_min", -1), default_seconds_to_sleep_);
+        }
         eff_shutdown = seconds_from_minutes(settings.GetInt("sleep_off_min", -1),
                                             default_seconds_to_shutdown_);
     }

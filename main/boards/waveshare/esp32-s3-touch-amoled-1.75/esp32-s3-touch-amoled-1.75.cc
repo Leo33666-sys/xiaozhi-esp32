@@ -412,7 +412,7 @@ private:
     lv_obj_t* batt_meta_lbl_ = nullptr;
     lv_obj_t* batt_bars_[kBattBars] = {nullptr};
     bool sleep_enabled_ = true;
-    int sleep_dim_min_ = 1;   // NVS wifi/sleep_dim_min (0 = off, default 1 min)
+    int sleep_dim_sec_ = 60;  // NVS wifi/sleep_dim_sec (0 = off, default 60 sec)
     int sleep_off_min_ = 5;   // NVS wifi/sleep_off_min (0 = off, default 5 min)
     std::vector<BattSample> batt_hist_;
     int batt_sample_sec_ = 0;
@@ -2838,16 +2838,22 @@ private:
     void LoadSleepConfigFromNvs() {
         Settings st("wifi", false);
         sleep_enabled_ = st.GetBool("sleep_mode", true);
-        int dim_v = st.GetInt("sleep_dim_min", -1);
+        int dim_sec = st.GetInt("sleep_dim_sec", -1);
+        if (dim_sec >= 0 && dim_sec <= 86400) {
+            sleep_dim_sec_ = dim_sec;
+        } else {
+            int dim_v = st.GetInt("sleep_dim_min", -1);
+            sleep_dim_sec_ = (dim_v >= 0 && dim_v <= 1440) ? (dim_v * 60) : 60;
+        }
         int off_v = st.GetInt("sleep_off_min", -1);
-        sleep_dim_min_ = (dim_v >= 0 && dim_v <= 1440) ? dim_v : 1;
         sleep_off_min_ = (off_v >= 0 && off_v <= 1440) ? off_v : 5;
     }
 
     void SaveSleepConfigToNvs() {
         Settings st("wifi", true);
         st.SetBool("sleep_mode", sleep_enabled_);
-        st.SetInt("sleep_dim_min", sleep_dim_min_);
+        st.SetInt("sleep_dim_sec", sleep_dim_sec_);
+        st.SetInt("sleep_dim_min", (sleep_dim_sec_ <= 0) ? 0 : (sleep_dim_sec_ + 59) / 60);
         st.SetInt("sleep_off_min", sleep_off_min_);
         if (on_sleep_toggle_) {
             bool en = sleep_enabled_;
@@ -2999,8 +3005,13 @@ private:
             lv_label_set_text(set_sleep_mode_lbl_, sleep_enabled_ ? "자동절전 : 켜짐" : "자동절전 : 꺼짐");
         }
         if (set_dim_lbl_) {
-            if (sleep_dim_min_ <= 0) lv_label_set_text(set_dim_lbl_, "어두워짐 : 안함");
-            else lv_label_set_text_fmt(set_dim_lbl_, "어두워짐 : %d분", sleep_dim_min_);
+            if (sleep_dim_sec_ <= 0) {
+                lv_label_set_text(set_dim_lbl_, "어두워짐 : 안함");
+            } else if (sleep_dim_sec_ < 60) {
+                lv_label_set_text_fmt(set_dim_lbl_, "어두워짐 : %d초", sleep_dim_sec_);
+            } else {
+                lv_label_set_text_fmt(set_dim_lbl_, "어두워짐 : %d분", sleep_dim_sec_ / 60);
+            }
         }
         if (set_off_lbl_) {
             if (sleep_off_min_ <= 0) lv_label_set_text(set_off_lbl_, "자동 꺼짐 : 안함");
@@ -4209,15 +4220,16 @@ private:
 
         lv_obj_t* dim_btn = CreatePillBtn(set_sleep_box_, "어두워짐 : 1분", 310, 54, 0x0C3559, 0x38BDF8, [](lv_event_t* e) {
             auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
-            static const int kDimPresets[] = {1, 2, 3, 5, 10, 0};
+            static const int kDimPresets[] = {15, 30, 60, 120, 180, 300, 600, 0};
+            constexpr int kDimCount = static_cast<int>(sizeof(kDimPresets) / sizeof(kDimPresets[0]));
             int next = kDimPresets[0];
-            for (int i = 0; i < 6; ++i) {
-                if (self->sleep_dim_min_ == kDimPresets[i]) {
-                    next = kDimPresets[(i + 1) % 6];
+            for (int i = 0; i < kDimCount; ++i) {
+                if (self->sleep_dim_sec_ == kDimPresets[i]) {
+                    next = kDimPresets[(i + 1) % kDimCount];
                     break;
                 }
             }
-            self->sleep_dim_min_ = next;
+            self->sleep_dim_sec_ = next;
             self->SaveSleepConfigToNvs();
             PlaySfxAsync(kSfxDialTickView());
             self->UpdateSettingsUI();
