@@ -196,17 +196,31 @@ private:
     lv_obj_t* app_coupang_view_ = nullptr;
     lv_obj_t* app_stock_view_ = nullptr;
 
-    // Stock Total Mini-App UI (Total KRW + Day Change only)
+    // Stock Total Mini-App UI (Total + KR + US split!)
+    lv_obj_t* stock_hdr_lbl_ = nullptr;
     lv_obj_t* stock_card_ = nullptr;
     lv_obj_t* stock_total_lbl_ = nullptr;
     lv_obj_t* stock_diff_lbl_ = nullptr;
-    lv_obj_t* stock_meta_lbl_ = nullptr;
+    lv_obj_t* stock_kr_row_ = nullptr;
+    lv_obj_t* stock_kr_lbl_ = nullptr;
+    lv_obj_t* stock_kr_val_lbl_ = nullptr;
+    lv_obj_t* stock_us_row_ = nullptr;
+    lv_obj_t* stock_us_lbl_ = nullptr;
+    lv_obj_t* stock_us_val_lbl_ = nullptr;
     lv_obj_t* stock_times_lbl_ = nullptr;
     int stock_count_ = 0;
     int stock_up_ = 0;
+    int stock_kr_count_ = 0;
+    int stock_kr_up_ = 0;
+    int stock_us_count_ = 0;
+    int stock_us_up_ = 0;
     std::string stock_total_ = "0원";
     std::string stock_diff_ = "0원";
     std::string stock_pct_ = "0.0%";
+    std::string stock_kr_total_ = "0원";
+    std::string stock_kr_pct_ = "0.0%";
+    std::string stock_us_total_ = "0원";
+    std::string stock_us_pct_ = "0.0%";
     std::string stock_time_ = "--:--";
     std::string stock_times_ = "08:55, 15:35";
 
@@ -800,9 +814,17 @@ private:
         std::vector<MemoItem> memos;
         int stock_count = 0;
         int stock_up = 0;
+        int stock_kr_count = 0;
+        int stock_kr_up = 0;
+        int stock_us_count = 0;
+        int stock_us_up = 0;
         std::string stock_total;
         std::string stock_diff;
         std::string stock_pct;
+        std::string stock_kr_total;
+        std::string stock_kr_pct;
+        std::string stock_us_total;
+        std::string stock_us_pct;
         std::string stock_time;
         std::string stock_times;
         bool ok = false;
@@ -889,20 +911,29 @@ private:
         }
         cJSON* pf = cJSON_GetObjectItem(root, "portfolio");
         if (cJSON_IsObject(pf)) {
-            cJSON* jc = cJSON_GetObjectItem(pf, "count");
-            cJSON* ju = cJSON_GetObjectItem(pf, "up");
-            cJSON* jt = cJSON_GetObjectItem(pf, "total");
-            cJSON* jd = cJSON_GetObjectItem(pf, "diff");
-            cJSON* jp = cJSON_GetObjectItem(pf, "pct");
-            cJSON* jtm = cJSON_GetObjectItem(pf, "time");
-            cJSON* jtms = cJSON_GetObjectItem(pf, "times");
-            if (cJSON_IsNumber(jc)) out.stock_count = jc->valueint;
-            if (cJSON_IsNumber(ju)) out.stock_up = ju->valueint;
-            if (cJSON_IsString(jt) && jt->valuestring) out.stock_total = jt->valuestring;
-            if (cJSON_IsString(jd) && jd->valuestring) out.stock_diff = jd->valuestring;
-            if (cJSON_IsString(jp) && jp->valuestring) out.stock_pct = jp->valuestring;
-            if (cJSON_IsString(jtm) && jtm->valuestring) out.stock_time = jtm->valuestring;
-            if (cJSON_IsString(jtms) && jtms->valuestring) out.stock_times = jtms->valuestring;
+            auto gi = [&](const char* k) -> int {
+                cJSON* v = cJSON_GetObjectItem(pf, k);
+                return cJSON_IsNumber(v) ? v->valueint : 0;
+            };
+            auto gs = [&](const char* k) -> std::string {
+                cJSON* v = cJSON_GetObjectItem(pf, k);
+                return (cJSON_IsString(v) && v->valuestring) ? std::string(v->valuestring) : std::string();
+            };
+            out.stock_count = gi("count");
+            out.stock_up = gi("up");
+            out.stock_kr_count = gi("kr_count");
+            out.stock_kr_up = gi("kr_up");
+            out.stock_us_count = gi("us_count");
+            out.stock_us_up = gi("us_up");
+            out.stock_total = gs("total");
+            out.stock_diff = gs("diff");
+            out.stock_pct = gs("pct");
+            out.stock_kr_total = gs("kr_total");
+            out.stock_kr_pct = gs("kr_pct");
+            out.stock_us_total = gs("us_total");
+            out.stock_us_pct = gs("us_pct");
+            out.stock_time = gs("time");
+            out.stock_times = gs("times");
         }
         out.ok = !out.weather.empty() || !out.schedule.empty();
         cJSON_Delete(root);
@@ -925,9 +956,17 @@ private:
             memo_del_confirm_idx_ = -1;
             stock_count_ = s.stock_count;
             stock_up_ = s.stock_up;
+            stock_kr_count_ = s.stock_kr_count;
+            stock_kr_up_ = s.stock_kr_up;
+            stock_us_count_ = s.stock_us_count;
+            stock_us_up_ = s.stock_us_up;
             if (!s.stock_total.empty()) stock_total_ = s.stock_total;
             if (!s.stock_diff.empty()) stock_diff_ = s.stock_diff;
             if (!s.stock_pct.empty()) stock_pct_ = s.stock_pct;
+            if (!s.stock_kr_total.empty()) stock_kr_total_ = s.stock_kr_total;
+            if (!s.stock_kr_pct.empty()) stock_kr_pct_ = s.stock_kr_pct;
+            if (!s.stock_us_total.empty()) stock_us_total_ = s.stock_us_total;
+            if (!s.stock_us_pct.empty()) stock_us_pct_ = s.stock_us_pct;
             if (!s.stock_time.empty()) stock_time_ = s.stock_time;
             if (!s.stock_times.empty()) stock_times_ = s.stock_times;
         } else {
@@ -2471,31 +2510,60 @@ private:
         if (schedule_body_lbl_) lv_label_set_text(schedule_body_lbl_, schedule_text_.c_str());
     }
 
-    // ===== Stock Total Mini-App Update =====
+    // ===== Stock Total Mini-App Update (Total + KR + US Split) =====
     void UpdateStockUI() {
-        uint32_t accent = (stock_up_ > 0) ? 0xFB7185 : ((stock_up_ < 0) ? 0x38BDF8 : 0x64748B);
+        auto dir_color = [](int u) -> uint32_t {
+            return (u > 0) ? 0xFB7185 : ((u < 0) ? 0x38BDF8 : 0x94A3B8);
+        };
+        uint32_t tot_col = dir_color(stock_up_);
+        uint32_t kr_col = dir_color(stock_kr_up_);
+        uint32_t us_col = dir_color(stock_us_up_);
+
+        if (stock_hdr_lbl_) {
+            lv_label_set_text_fmt(stock_hdr_lbl_, "보유 자산 · %s", stock_time_.c_str());
+        }
         if (stock_card_) {
-            lv_obj_set_style_border_color(stock_card_, lv_color_hex(accent), 0);
+            lv_obj_set_style_border_color(stock_card_, lv_color_hex(tot_col), 0);
         }
         if (stock_count_ <= 0) {
             if (stock_total_lbl_) lv_label_set_text(stock_total_lbl_, "종목 미등록");
             if (stock_diff_lbl_) {
-                lv_label_set_text(stock_diff_lbl_, "텔레그램으로 종목을");
+                lv_label_set_text(stock_diff_lbl_, "텔레그램 사진으로 등록!");
                 lv_obj_set_style_text_color(stock_diff_lbl_, lv_color_hex(0x94A3B8), 0);
             }
-            if (stock_meta_lbl_) lv_label_set_text(stock_meta_lbl_, "알려주면 총액 표시!");
+            if (stock_kr_row_) lv_obj_add_flag(stock_kr_row_, LV_OBJ_FLAG_HIDDEN);
+            if (stock_us_row_) lv_obj_add_flag(stock_us_row_, LV_OBJ_FLAG_HIDDEN);
         } else {
             if (stock_total_lbl_) lv_label_set_text(stock_total_lbl_, stock_total_.c_str());
             if (stock_diff_lbl_) {
                 lv_label_set_text_fmt(stock_diff_lbl_, "%s (%s)", stock_diff_.c_str(), stock_pct_.c_str());
-                lv_obj_set_style_text_color(stock_diff_lbl_, lv_color_hex(accent), 0);
+                lv_obj_set_style_text_color(stock_diff_lbl_, lv_color_hex(tot_col), 0);
             }
-            if (stock_meta_lbl_) {
-                lv_label_set_text_fmt(stock_meta_lbl_, "%d종목 · %s 기준", stock_count_, stock_time_.c_str());
+            if (stock_kr_row_) {
+                lv_obj_remove_flag(stock_kr_row_, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_set_style_border_color(stock_kr_row_, lv_color_hex(kr_col), 0);
+            }
+            if (stock_kr_lbl_) {
+                lv_label_set_text_fmt(stock_kr_lbl_, "국내 %s", stock_kr_pct_.c_str());
+                lv_obj_set_style_text_color(stock_kr_lbl_, lv_color_hex(kr_col), 0);
+            }
+            if (stock_kr_val_lbl_) {
+                lv_label_set_text(stock_kr_val_lbl_, stock_kr_total_.c_str());
+            }
+            if (stock_us_row_) {
+                lv_obj_remove_flag(stock_us_row_, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_set_style_border_color(stock_us_row_, lv_color_hex(us_col), 0);
+            }
+            if (stock_us_lbl_) {
+                lv_label_set_text_fmt(stock_us_lbl_, "해외 %s", stock_us_pct_.c_str());
+                lv_obj_set_style_text_color(stock_us_lbl_, lv_color_hex(us_col), 0);
+            }
+            if (stock_us_val_lbl_) {
+                lv_label_set_text(stock_us_val_lbl_, stock_us_total_.c_str());
             }
         }
         if (stock_times_lbl_) {
-            lv_label_set_text_fmt(stock_times_lbl_, "자동표시 %s",
+            lv_label_set_text_fmt(stock_times_lbl_, "자동 %s",
                                   stock_times_.empty() ? "08:55, 15:35" : stock_times_.c_str());
         }
     }
@@ -4233,50 +4301,90 @@ private:
         app_coupang_view_ = make_view(0x000000);
         BuildCoupangView(app_coupang_view_);
 
-        // ---- 11. Stock Total Asset Mini-App (Total KRW + Day Change only) ----
+        // ---- 11. Stock Total Asset Mini-App (Total + KR + US Split) ----
         app_stock_view_ = make_view(0x050C14);
-        lv_obj_t* sthdr = lv_label_create(app_stock_view_);
-        lv_label_set_text(sthdr, "보유 자산 총액");
-        lv_obj_set_style_text_color(sthdr, lv_color_hex(0x94A3B8), 0);
-        lv_obj_align(sthdr, LV_ALIGN_TOP_MID, 0, 32);
+        stock_hdr_lbl_ = lv_label_create(app_stock_view_);
+        lv_label_set_text(stock_hdr_lbl_, "보유 자산");
+        lv_obj_set_style_text_color(stock_hdr_lbl_, lv_color_hex(0x94A3B8), 0);
+        lv_obj_align(stock_hdr_lbl_, LV_ALIGN_TOP_MID, 0, 22);
 
+        // Hero Total Card
         stock_card_ = lv_obj_create(app_stock_view_);
-        lv_obj_set_size(stock_card_, 344, 178);
-        lv_obj_set_style_radius(stock_card_, 24, 0);
+        lv_obj_set_size(stock_card_, 328, 92);
+        lv_obj_set_style_radius(stock_card_, 20, 0);
         lv_obj_set_style_bg_color(stock_card_, lv_color_hex(0x0D1B2A), 0);
         lv_obj_set_style_bg_opa(stock_card_, LV_OPA_COVER, 0);
         lv_obj_set_style_border_width(stock_card_, 3, 0);
         lv_obj_set_style_border_color(stock_card_, lv_color_hex(0x64748B), 0);
-        lv_obj_set_style_pad_all(stock_card_, 10, 0);
+        lv_obj_set_style_pad_all(stock_card_, 6, 0);
         lv_obj_remove_flag(stock_card_, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(stock_card_, LV_OBJ_FLAG_GESTURE_BUBBLE);
-        lv_obj_align(stock_card_, LV_ALIGN_TOP_MID, 0, 82);
+        lv_obj_align(stock_card_, LV_ALIGN_TOP_MID, 0, 60);
 
         stock_total_lbl_ = lv_label_create(stock_card_);
         lv_label_set_text(stock_total_lbl_, "불러오는 중...");
         lv_obj_set_style_text_color(stock_total_lbl_, lv_color_hex(0xFFFFFF), 0);
-        lv_obj_align(stock_total_lbl_, LV_ALIGN_TOP_MID, 0, 14);
+        lv_obj_align(stock_total_lbl_, LV_ALIGN_TOP_MID, 0, 4);
 
         stock_diff_lbl_ = lv_label_create(stock_card_);
         lv_label_set_text(stock_diff_lbl_, "");
         lv_obj_set_style_text_color(stock_diff_lbl_, lv_color_hex(0x94A3B8), 0);
-        lv_obj_align(stock_diff_lbl_, LV_ALIGN_TOP_MID, 0, 68);
+        lv_obj_align(stock_diff_lbl_, LV_ALIGN_BOTTOM_MID, 0, -4);
 
-        stock_meta_lbl_ = lv_label_create(stock_card_);
-        lv_label_set_text(stock_meta_lbl_, "");
-        lv_obj_set_style_text_color(stock_meta_lbl_, lv_color_hex(0x94A3B8), 0);
-        lv_obj_align(stock_meta_lbl_, LV_ALIGN_BOTTOM_MID, 0, -10);
+        // KR Stocks Row
+        stock_kr_row_ = lv_obj_create(app_stock_view_);
+        lv_obj_set_size(stock_kr_row_, 346, 58);
+        lv_obj_set_style_radius(stock_kr_row_, 16, 0);
+        lv_obj_set_style_bg_color(stock_kr_row_, lv_color_hex(0x0B1626), 0);
+        lv_obj_set_style_bg_opa(stock_kr_row_, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(stock_kr_row_, 2, 0);
+        lv_obj_set_style_border_color(stock_kr_row_, lv_color_hex(0x334155), 0);
+        lv_obj_set_style_pad_all(stock_kr_row_, 0, 0);
+        lv_obj_remove_flag(stock_kr_row_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(stock_kr_row_, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        lv_obj_align(stock_kr_row_, LV_ALIGN_TOP_MID, 0, 164);
+
+        stock_kr_lbl_ = lv_label_create(stock_kr_row_);
+        lv_label_set_text(stock_kr_lbl_, "국내");
+        lv_obj_align(stock_kr_lbl_, LV_ALIGN_LEFT_MID, 14, 0);
+
+        stock_kr_val_lbl_ = lv_label_create(stock_kr_row_);
+        lv_label_set_text(stock_kr_val_lbl_, "0원");
+        lv_obj_set_style_text_color(stock_kr_val_lbl_, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_align(stock_kr_val_lbl_, LV_ALIGN_RIGHT_MID, -14, 0);
+
+        // US Stocks Row
+        stock_us_row_ = lv_obj_create(app_stock_view_);
+        lv_obj_set_size(stock_us_row_, 346, 58);
+        lv_obj_set_style_radius(stock_us_row_, 16, 0);
+        lv_obj_set_style_bg_color(stock_us_row_, lv_color_hex(0x0B1626), 0);
+        lv_obj_set_style_bg_opa(stock_us_row_, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(stock_us_row_, 2, 0);
+        lv_obj_set_style_border_color(stock_us_row_, lv_color_hex(0x334155), 0);
+        lv_obj_set_style_pad_all(stock_us_row_, 0, 0);
+        lv_obj_remove_flag(stock_us_row_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(stock_us_row_, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        lv_obj_align(stock_us_row_, LV_ALIGN_TOP_MID, 0, 232);
+
+        stock_us_lbl_ = lv_label_create(stock_us_row_);
+        lv_label_set_text(stock_us_lbl_, "해외");
+        lv_obj_align(stock_us_lbl_, LV_ALIGN_LEFT_MID, 14, 0);
+
+        stock_us_val_lbl_ = lv_label_create(stock_us_row_);
+        lv_label_set_text(stock_us_val_lbl_, "0원");
+        lv_obj_set_style_text_color(stock_us_val_lbl_, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_align(stock_us_val_lbl_, LV_ALIGN_RIGHT_MID, -14, 0);
 
         stock_times_lbl_ = lv_label_create(app_stock_view_);
-        lv_label_set_text(stock_times_lbl_, "자동표시 08:55, 15:35");
+        lv_label_set_text(stock_times_lbl_, "자동 08:55, 15:35");
         lv_obj_set_style_text_color(stock_times_lbl_, lv_color_hex(0x64748B), 0);
-        lv_obj_align(stock_times_lbl_, LV_ALIGN_TOP_MID, 0, 276);
+        lv_obj_align(stock_times_lbl_, LV_ALIGN_TOP_MID, 0, 302);
 
-        lv_obj_t* stref = CreatePillBtn(app_stock_view_, "새로고침", 156, 48, 0x1D4ED8, 0x60A5FA, [](lv_event_t* e) {
+        lv_obj_t* stref = CreatePillBtn(app_stock_view_, "새로고침", 156, 46, 0x1D4ED8, 0x60A5FA, [](lv_event_t* e) {
             PlaySfxAsync(kSfxClickOnView());
             static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->RequestInfoRefresh(true);
         }, this);
-        lv_obj_align(stref, LV_ALIGN_TOP_MID, 0, 330);
+        lv_obj_align(stref, LV_ALIGN_TOP_MID, 0, 348);
 
         lv_obj_add_flag(app_panel_, LV_OBJ_FLAG_HIDDEN);
     }
