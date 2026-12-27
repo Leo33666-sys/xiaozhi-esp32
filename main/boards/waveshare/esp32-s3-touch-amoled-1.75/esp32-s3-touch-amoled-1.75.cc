@@ -68,6 +68,20 @@ public:
         WriteReg(0x61, 0x02);
         WriteReg(0x62, 0x08);
         WriteReg(0x63, 0x01);
+
+        // Enable PWRON short-press IRQ (Reg 0x41 bit 3 = ponsp_irq_en) and clear pending flags (Reg 0x49)
+        uint8_t irq_en1 = ReadReg(0x41);
+        WriteReg(0x41, static_cast<uint8_t>(irq_en1 | 0x08));
+        WriteReg(0x49, 0xFF);
+    }
+
+    bool ConsumePowerShortPress() {
+        uint8_t st = ReadReg(0x49);
+        if (st & 0x08) {
+            WriteReg(0x49, 0x08);  // Write-1-to-clear ponsp_irq
+            return true;
+        }
+        return false;
     }
 };
 
@@ -129,8 +143,12 @@ public:
 private:
     std::function<void()> on_wifi_reset_;
     std::function<void(bool)> on_sleep_toggle_;
+    std::function<void()> on_pwr_short_press_;
     Qmi8658Imu* imu_ = nullptr;
     Pmic* pmic_ = nullptr;
+    int pwr_poll_div_ = 0;
+    lv_obj_t* sleep_lock_shield_ = nullptr;
+    bool touch_locked_ = false;
 
     TopPage top_page_ = kPageHome;
     NativeApp active_app_ = kAppNone;
@@ -3072,6 +3090,21 @@ private:
 
     // ===== 30fps Animation & 6-Axis IMU Tick =====
     void OnAnimTick() {
+        // 0) Poll AXP2101 upper PWR button short-press every 250ms (serialized on LVGL thread with IMU I2C)
+        if (++pwr_poll_div_ >= 2) {
+            pwr_poll_div_ = 0;
+            if (pmic_ && pmic_->ConsumePowerShortPress()) {
+                if (on_pwr_short_press_) {
+                    auto cb = on_pwr_short_press_;
+                    Application::GetInstance().Schedule([cb]() { cb(); });
+                }
+            }
+        }
+        // Skip UI animations while screen is manually locked off
+        if (touch_locked_) {
+            return;
+        }
+
         // 1) Zen Ripple Pond animation
         if (active_app_ == kAppFidget && fidget_toy_ == kFidgetRipple) {
             for (int i = 0; i < 3; ++i) {
@@ -5089,6 +5122,7 @@ private:
     // ===== Global Swipe Gesture Handler =====
     static void GestureEventCb(lv_event_t* e) {
         auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+        if (self->touch_locked_) return;
         lv_indev_t* indev = lv_indev_active();
         if (indev == nullptr) return;
         lv_dir_t dir = lv_indev_get_gesture_dir(indev);
@@ -5211,13 +5245,31 @@ public:
                      Qmi8658Imu* imu = nullptr,
                      Pmic* pmic = nullptr,
                      std::function<void()> on_wifi_reset = nullptr,
-                     std::function<void(bool)> on_sleep_toggle = nullptr)
+                     std::function<void(bool)> on_sleep_toggle = nullptr,
+                     std::function<void()> on_pwr_short_press = nullptr)
         : SpiLcdDisplay(io_handle, panel_handle,
                         width, height, offset_x, offset_y, mirror_x, mirror_y, swap_xy),
           on_wifi_reset_(std::move(on_wifi_reset)),
           on_sleep_toggle_(std::move(on_sleep_toggle)),
+          on_pwr_short_press_(std::move(on_pwr_short_press)),
           imu_(imu),
           pmic_(pmic) {
+    }
+
+    void SetTouchLockOverlay(bool locked) {
+        DisplayLockGuard lock(this);
+        touch_locked_ = locked;
+        if (!sleep_lock_shield_) return;
+        if (locked) {
+            lv_obj_remove_flag(sleep_lock_shield_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(sleep_lock_shield_);
+        } else {
+            lv_obj_add_flag(sleep_lock_shield_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+    bool IsTouchLocked() const {
+        return touch_locked_;
     }
 
     bool IsInsideSubScreen() const {
@@ -5418,6 +5470,20 @@ public:
         SetupCardOverlay(screen);
         LoadSleepConfigFromNvs();
 
+        // Topmost black shield for manual screen-off + touch lock (absorbs all touches & swipes)
+        sleep_lock_shield_ = lv_obj_create(screen);
+        lv_obj_set_size(sleep_lock_shield_, LV_HOR_RES, LV_VER_RES);
+        lv_obj_set_style_radius(sleep_lock_shield_, 0, 0);
+        lv_obj_set_style_border_width(sleep_lock_shield_, 0, 0);
+        lv_obj_set_style_pad_all(sleep_lock_shield_, 0, 0);
+        lv_obj_set_style_bg_color(sleep_lock_shield_, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_opa(sleep_lock_shield_, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(sleep_lock_shield_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(sleep_lock_shield_, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        lv_obj_add_flag(sleep_lock_shield_, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_align(sleep_lock_shield_, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_add_flag(sleep_lock_shield_, LV_OBJ_FLAG_HIDDEN);
+
         lv_obj_add_event_cb(screen, GestureEventCb, LV_EVENT_GESTURE, this);
         lv_display_add_event_cb(display_, rounder_event_cb, LV_EVENT_INVALIDATE_AREA, NULL);
 
@@ -5489,18 +5555,51 @@ private:
     esp_io_expander_handle_t io_expander = NULL;
     PowerSaveTimer* power_save_timer_;
     bool user_sleep_enabled_ = true;
+    std::atomic<bool> manual_screen_off_{false};
     int64_t last_touch_wake_us_ = 0;
+
+    void EnterManualScreenOff() {
+        manual_screen_off_.store(true);
+        if (display_) display_->SetTouchLockOverlay(true);
+        if (backlight_) backlight_->SetBrightness(0, false);
+        ESP_LOGI(TAG, "Manual screen-off + touch lock enabled");
+    }
+
+    void WakeFromManualScreenOff() {
+        if (!manual_screen_off_.exchange(false)) return;
+        if (display_) {
+            display_->SetTouchLockOverlay(false);
+            display_->SetPowerSaveMode(false);
+        }
+        if (backlight_) backlight_->RestoreBrightness();
+        if (power_save_timer_) power_save_timer_->WakeUp();
+        ESP_LOGI(TAG, "Woke from manual screen-off + touch lock");
+    }
+
+    void ToggleManualScreenOff() {
+        if (manual_screen_off_.load()) {
+            WakeFromManualScreenOff();
+        } else {
+            EnterManualScreenOff();
+        }
+    }
 
     void InitializePowerSaveTimer() {
         Settings st("wifi", false);
         user_sleep_enabled_ = st.GetBool("sleep_mode", true);
         power_save_timer_ = new PowerSaveTimer(-1, 60, 300);
         power_save_timer_->OnEnterSleepMode([this]() {
-            GetDisplay()->SetPowerSaveMode(true);
-            GetBacklight()->SetBrightness(20); });
+            if (!manual_screen_off_.load()) {
+                GetDisplay()->SetPowerSaveMode(true);
+                GetBacklight()->SetBrightness(20);
+            }
+        });
         power_save_timer_->OnExitSleepMode([this]() {
-            GetDisplay()->SetPowerSaveMode(false);
-            GetBacklight()->RestoreBrightness(); });
+            if (!manual_screen_off_.load()) {
+                GetDisplay()->SetPowerSaveMode(false);
+                GetBacklight()->RestoreBrightness();
+            }
+        });
         power_save_timer_->OnShutdownRequest([this](){
             pmic_->PowerOff(); });
         power_save_timer_->SetEnabled(user_sleep_enabled_);
@@ -5550,6 +5649,11 @@ private:
 
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
+            // If screen is manually locked off, side button wakes it cleanly first!
+            if (manual_screen_off_.load()) {
+                WakeFromManualScreenOff();
+                return;
+            }
             auto& app = Application::GetInstance();
             // If user is inside Fidget Hub / App / Quick Panel / Wi-Fi UI, BOOT button cleanly exits to Home!
             if (display_ && display_->IsInsideSubScreen()) {
@@ -5632,6 +5736,9 @@ private:
                 bool dischg = pmic_ ? pmic_->IsDischarging() : true;
                 power_save_timer_->SetEnabled(enabled && dischg);
                 power_save_timer_->WakeUp();
+            },
+            [this]() {
+                ToggleManualScreenOff();
             });
         backlight_ = new CustomBacklight(panel_io);
         backlight_->RestoreBrightness();
@@ -5666,15 +5773,15 @@ private:
         };
         lv_indev_t* touch_indev = lvgl_port_add_touch(&touch_cfg);
         if (touch_indev != nullptr) {
-            // Wake immediately from dim/sleep on ANY screen touch (scheduled off LVGL thread to avoid lock deadlock)
+            // Wake immediately from auto-dim on touch, EXCEPT when manually screen-locked!
             lv_indev_add_event_cb(touch_indev, [](lv_event_t* e) {
                 auto* self = static_cast<WaveshareEsp32s3TouchAMOLED1inch75*>(lv_event_get_user_data(e));
-                if (!self) return;
+                if (!self || self->manual_screen_off_.load()) return;
                 int64_t now_us = esp_timer_get_time();
                 if (now_us - self->last_touch_wake_us_ < 400000LL) return;
                 self->last_touch_wake_us_ = now_us;
                 Application::GetInstance().Schedule([self]() {
-                    if (self->power_save_timer_) {
+                    if (self->power_save_timer_ && !self->manual_screen_off_.load()) {
                         self->power_save_timer_->WakeUp();
                     }
                 });
@@ -5796,7 +5903,11 @@ public:
 
     virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
         if (level != PowerSaveLevel::LOW_POWER) {
-            power_save_timer_->WakeUp();
+            if (manual_screen_off_.load()) {
+                WakeFromManualScreenOff();
+            } else {
+                power_save_timer_->WakeUp();
+            }
         }
         WifiBoard::SetPowerSaveLevel(level);
     }
