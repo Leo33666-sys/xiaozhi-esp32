@@ -41,6 +41,7 @@
 #include <ctime>
 #include <functional>
 #include <string>
+#include <string_view>
 
 #define TAG "WaveshareEsp32s3TouchAMOLED1inch75"
 #define CARD_SERVER_BASE "http://192.168.219.100:8004"
@@ -105,8 +106,17 @@ public:
         kAppTimer = 4,
         kAppCalc = 5,
         kAppCrosshair = 6,
-        kAppGravity = 7,
+        kAppFidget = 7,
         kAppSettings = 8,
+    };
+
+    enum FidgetToy {
+        kFidgetBubble = 0,
+        kFidgetSwitch = 1,
+        kFidgetDial = 2,
+        kFidgetRipple = 3,
+        kFidgetGravity = 4,
+        kFidgetCount = 5,
     };
 
 private:
@@ -119,19 +129,30 @@ private:
     NativeApp active_app_ = kAppNone;
     int64_t last_gesture_us_ = 0;
 
-    // ===== Home Native Petting / Shake Reaction (Face + Cute SFX only, no combo/bubble clutter) =====
+    // ===== Home Native Petting / Shake Reaction (Big Face + Cute SFX only) =====
     lv_obj_t* home_touch_layer_ = nullptr;
     int64_t last_poke_us_ = 0;
     int64_t last_shake_us_ = 0;
     bool poke_active_ = false;
 
-    // ===== Quick Settings Panel (Swipe Down) =====
+    // ===== Galaxy Watch Style Quick Settings Panel (Swipe Down) =====
     lv_obj_t* quick_panel_ = nullptr;
-    lv_obj_t* bright_label_ = nullptr;
+    lv_obj_t* quick_status_lbl_ = nullptr;
+    lv_obj_t* quick_torch_btn_ = nullptr;
+    lv_obj_t* quick_mute_btn_ = nullptr;
+    lv_obj_t* quick_mute_lbl_ = nullptr;
+    lv_obj_t* quick_sleep_btn_ = nullptr;
+    lv_obj_t* quick_sleep_lbl_ = nullptr;
+    lv_obj_t* quick_bright_btn_ = nullptr;
+    lv_obj_t* quick_bright_lbl_ = nullptr;
     lv_obj_t* bright_slider_ = nullptr;
-    lv_obj_t* vol_label_ = nullptr;
     lv_obj_t* vol_slider_ = nullptr;
-    lv_obj_t* batt_info_label_ = nullptr;
+    int prev_volume_ = 70;
+    bool is_muted_ = false;
+
+    // Flashlight Overlay
+    lv_obj_t* flashlight_panel_ = nullptr;
+    int prev_brightness_ = 80;
 
     // ===== Native Clock Watch Face (Page 1) =====
     lv_obj_t* clock_panel_ = nullptr;
@@ -151,7 +172,7 @@ private:
     lv_obj_t* clock_dig_weather_lbl_ = nullptr;
     bool clock_digital_mode_ = false;
 
-    // ===== Native 3x3 App Launcher (Page 2) =====
+    // ===== Native 3x3 App Launcher (Page 2, Settings removed -> Fidget Hub added) =====
     lv_obj_t* launcher_panel_ = nullptr;
 
     // ===== Native App Container =====
@@ -162,7 +183,7 @@ private:
     lv_obj_t* app_timer_view_ = nullptr;
     lv_obj_t* app_calc_view_ = nullptr;
     lv_obj_t* app_crosshair_view_ = nullptr;
-    lv_obj_t* app_gravity_view_ = nullptr;
+    lv_obj_t* app_fidget_view_ = nullptr;
     lv_obj_t* app_settings_view_ = nullptr;
 
     // Weather UI
@@ -226,15 +247,50 @@ private:
     lv_obj_t* ch_angle_lbl_ = nullptr;
     int ch_palette_idx_ = 0;
 
-    // Gravitysphere (6-Axis Physics Ball) UI & State
+    // ===== Digital Fidget Hub (5 Toys, Swipe Left/Right to switch, Swipe Up / BOOT to exit) =====
+    FidgetToy fidget_toy_ = kFidgetBubble;
+    lv_obj_t* fidget_title_lbl_ = nullptr;
+    lv_obj_t* fidget_dots_lbl_ = nullptr;
+    lv_obj_t* fidget_panels_[kFidgetCount] = {nullptr};
+
+    // Toy 0: Bubble Pop (7 bubbles)
+    lv_obj_t* bubble_btns_[7] = {nullptr};
+    bool bubble_popped_[7] = {false};
+
+    // Toy 1: Mechanical Click Switch
+    lv_obj_t* sw_outer_btn_ = nullptr;
+    lv_obj_t* sw_cap_ = nullptr;
+    lv_obj_t* sw_cap_lbl_ = nullptr;
+    lv_obj_t* sw_count_lbl_ = nullptr;
+    bool sw_state_ = false;
+    int sw_clicks_ = 0;
+
+    // Toy 2: Rotary Click Wheel (12 detents)
+    lv_obj_t* dial_dots_[12] = {nullptr};
+    lv_obj_t* dial_center_lbl_ = nullptr;
+    int dial_pos_ = 0;
+    int dial_turns_ = 0;
+
+    // Toy 3: Zen Ripple Pond (3 expanding rings)
+    struct RippleSlot {
+        lv_obj_t* obj = nullptr;
+        int x = 233;
+        int y = 233;
+        int radius = 0;
+        bool active = false;
+    };
+    RippleSlot ripples_[3];
+    int ripple_next_ = 0;
+
+    // Toy 4: Gravity Ball (6-axis + bounce SFX)
     lv_obj_t* grav_ring_ = nullptr;
     lv_obj_t* grav_ball_ = nullptr;
-    lv_obj_t* grav_hint_lbl_ = nullptr;
     float grav_x_ = 0.0f;
     float grav_y_ = 0.0f;
     float grav_vx_ = 0.0f;
     float grav_vy_ = 0.0f;
     int grav_color_idx_ = 0;
+    int64_t last_bounce_sfx_us_ = 0;
 
     // Settings UI & State
     lv_obj_t* set_batt_lbl_ = nullptr;
@@ -246,9 +302,9 @@ private:
 
     // Timers
     lv_timer_t* sec_timer_ = nullptr;
-    lv_timer_t* imu_timer_ = nullptr;
+    lv_timer_t* anim_timer_ = nullptr;
 
-    // ===== Optional PC Image Card Overlay (for Coupang thumbnails etc.) =====
+    // ===== Optional PC Image Card Overlay (Coupang thumbnails) =====
     static constexpr int kCardW = 466;
     static constexpr int kCardH = 466;
     static constexpr size_t kCardBytes = kCardW * kCardH * 2;
@@ -265,6 +321,13 @@ private:
         std::string card_name;
         std::string url;
     };
+
+    static void PlaySfxAsync(std::string_view sfx) {
+        if (sfx.empty()) return;
+        Application::GetInstance().Schedule([sfx]() {
+            Application::GetInstance().PlaySound(sfx);
+        });
+    }
 
     static void MakeFullscreenPanel(lv_obj_t* obj, uint32_t bg_hex = 0x000000) {
         lv_obj_set_size(obj, LV_HOR_RES, LV_VER_RES);
@@ -288,6 +351,29 @@ private:
         lv_obj_set_style_bg_color(btn, lv_color_hex(bg_hex), 0);
         lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
         lv_obj_set_style_border_width(btn, border_hex ? 2 : 0, 0);
+        lv_obj_set_style_border_color(btn, lv_color_hex(border_hex), 0);
+        lv_obj_set_style_shadow_width(btn, 0, 0);
+        lv_obj_add_flag(btn, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        lv_obj_t* lbl = lv_label_create(btn);
+        lv_label_set_text(lbl, text);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_center(lbl);
+        if (cb != nullptr) {
+            lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, user_data);
+        }
+        if (out_lbl != nullptr) *out_lbl = lbl;
+        return btn;
+    }
+
+    static lv_obj_t* CreateRoundToggle(lv_obj_t* parent, const char* text, int diameter,
+                                       uint32_t bg_hex, uint32_t border_hex,
+                                       lv_event_cb_t cb, void* user_data, lv_obj_t** out_lbl = nullptr) {
+        lv_obj_t* btn = lv_button_create(parent);
+        lv_obj_set_size(btn, diameter, diameter);
+        lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(btn, lv_color_hex(bg_hex), 0);
+        lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(btn, 2, 0);
         lv_obj_set_style_border_color(btn, lv_color_hex(border_hex), 0);
         lv_obj_set_style_shadow_width(btn, 0, 0);
         lv_obj_add_flag(btn, LV_OBJ_FLAG_GESTURE_BUBBLE);
@@ -556,7 +642,50 @@ private:
         }
     }
 
-    // ===== Home Native 0ms Petting & Shake (Face + Cute Robot SFX) =====
+    // ===== Trigger Wi-Fi AP Hotspot Mode (Fixes hidden overlay bug!) =====
+    void TriggerWifiConfig() {
+        CloseFlashlight();
+        CloseQuickSettings();
+        GoToTopPage(kPageHome);
+        PlaySfxAsync(kSfxClickOnView());
+        if (on_wifi_reset_) {
+            auto cb = on_wifi_reset_;
+            Application::GetInstance().Schedule([this, cb]() {
+                ShowNotification("Wi-Fi 설정 모드 여는 중...", 3000);
+                cb();
+            });
+        }
+    }
+
+    // ===== Flashlight (Galaxy Watch Torch) =====
+    bool IsFlashlightOpen() const {
+        return flashlight_panel_ != nullptr && !lv_obj_has_flag(flashlight_panel_, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    void OpenFlashlight() {
+        if (flashlight_panel_ == nullptr) return;
+        CloseQuickSettings();
+        auto* bl = Board::GetInstance().GetBacklight();
+        prev_brightness_ = bl ? bl->brightness() : 80;
+        lv_obj_remove_flag(flashlight_panel_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(flashlight_panel_);
+        PlaySfxAsync(kSfxClickOnView());
+        Application::GetInstance().Schedule([]() {
+            if (auto* b = Board::GetInstance().GetBacklight()) b->SetBrightness(100);
+        });
+    }
+
+    void CloseFlashlight() {
+        if (!IsFlashlightOpen()) return;
+        lv_obj_add_flag(flashlight_panel_, LV_OBJ_FLAG_HIDDEN);
+        int restore = prev_brightness_;
+        PlaySfxAsync(kSfxClickOffView());
+        Application::GetInstance().Schedule([restore]() {
+            if (auto* b = Board::GetInstance().GetBacklight()) b->SetBrightness(restore);
+        });
+    }
+
+    // ===== Home Native 0ms Petting & Shake (Face + Cute Robot SFX only) =====
     void TriggerNativeReaction(const char* emotion, std::string_view sfx) {
         last_poke_us_ = esp_timer_get_time();
         poke_active_ = true;
@@ -585,7 +714,7 @@ private:
         auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
         if (self == nullptr) return;
         if (self->top_page_ != kPageHome || self->active_app_ != kAppNone || self->IsCardOpen()) return;
-        if (self->quick_panel_ && !lv_obj_has_flag(self->quick_panel_, LV_OBJ_FLAG_HIDDEN)) return;
+        if (self->IsQuickOpen() || self->IsFlashlightOpen()) return;
         if (esp_timer_get_time() - self->last_gesture_us_ < 320000) return;
         if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) return;
 
@@ -640,13 +769,19 @@ private:
         if (quick_panel_ && IsQuickOpen()) {
             lv_obj_move_foreground(quick_panel_);
         }
+        if (flashlight_panel_ && IsFlashlightOpen()) {
+            lv_obj_move_foreground(flashlight_panel_);
+        }
         if (card_panel_ && IsCardOpen()) {
             lv_obj_move_foreground(card_panel_);
         }
-        // Adjust IMU polling rate: 33ms (30fps) for Crosshair/Gravity, 125ms (8Hz) for Home shake
-        if (imu_timer_) {
-            bool fast_imu = (active_app_ == kAppCrosshair || active_app_ == kAppGravity);
-            lv_timer_set_period(imu_timer_, fast_imu ? 33 : 125);
+
+        // Fast 30fps loop when Crosshair / Ripple / Gravity Ball is active
+        if (anim_timer_) {
+            bool fast = (active_app_ == kAppCrosshair) ||
+                        (active_app_ == kAppFidget &&
+                         (fidget_toy_ == kFidgetGravity || fidget_toy_ == kFidgetRipple));
+            lv_timer_set_period(anim_timer_, fast ? 33 : 125);
         }
     }
 
@@ -660,15 +795,39 @@ private:
         SyncVisibleLayers();
     }
 
+    void SwitchFidgetToy(int idx, bool play_tick = true) {
+        fidget_toy_ = static_cast<FidgetToy>((idx + kFidgetCount) % kFidgetCount);
+        static const char* kToyNames[kFidgetCount] = {
+            "뽁뽁이", "딸깍이", "다이얼", "물결", "자이로 구슬"
+        };
+        static const char* kToyDots[kFidgetCount] = {
+            "● ○ ○ ○ ○", "○ ● ○ ○ ○", "○ ○ ● ○ ○", "○ ○ ○ ● ○", "○ ○ ○ ○ ●"
+        };
+        if (fidget_title_lbl_) lv_label_set_text(fidget_title_lbl_, kToyNames[fidget_toy_]);
+        if (fidget_dots_lbl_) lv_label_set_text(fidget_dots_lbl_, kToyDots[fidget_toy_]);
+        for (int i = 0; i < kFidgetCount; ++i) {
+            if (!fidget_panels_[i]) continue;
+            if (i == fidget_toy_) lv_obj_remove_flag(fidget_panels_[i], LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(fidget_panels_[i], LV_OBJ_FLAG_HIDDEN);
+        }
+        if (fidget_toy_ == kFidgetGravity) {
+            grav_x_ = grav_y_ = grav_vx_ = grav_vy_ = 0.0f;
+            ApplyGravityColor();
+        }
+        if (play_tick) PlaySfxAsync(kSfxDialTickView());
+        SyncVisibleLayers();
+    }
+
     void OpenApp(NativeApp app, bool trigger_fetch = true) {
         HideCard();
         CloseQuickSettings();
+        CloseFlashlight();
         active_app_ = app;
 
         auto show_only = [&](lv_obj_t* target) {
             lv_obj_t* views[] = {
                 app_weather_view_, app_schedule_view_, app_alarm_view_, app_timer_view_,
-                app_calc_view_, app_crosshair_view_, app_gravity_view_, app_settings_view_,
+                app_calc_view_, app_crosshair_view_, app_fidget_view_, app_settings_view_,
             };
             for (lv_obj_t* v : views) {
                 if (!v) continue;
@@ -704,11 +863,10 @@ private:
                 show_only(app_crosshair_view_);
                 ApplyCrosshairPalette();
                 break;
-            case kAppGravity:
-                show_only(app_gravity_view_);
-                grav_x_ = grav_y_ = grav_vx_ = grav_vy_ = 0.0f;
-                ApplyGravityColor();
-                break;
+            case kAppFidget:
+                show_only(app_fidget_view_);
+                SwitchFidgetToy(static_cast<int>(fidget_toy_), false);
+                return;  // SwitchFidgetToy calls SyncVisibleLayers()
             case kAppSettings:
                 show_only(app_settings_view_);
                 UpdateSettingsUI();
@@ -721,12 +879,21 @@ private:
     }
 
     void NavigateBack() {
+        if (IsFlashlightOpen()) {
+            CloseFlashlight();
+            return;
+        }
         if (IsQuickOpen()) {
             CloseQuickSettings();
             return;
         }
         if (IsCardOpen()) {
             HideCard();
+            SyncVisibleLayers();
+            return;
+        }
+        if (active_app_ == kAppSettings) {
+            active_app_ = kAppNone;
             SyncVisibleLayers();
             return;
         }
@@ -742,22 +909,46 @@ private:
         }
     }
 
-    // ===== Quick Settings =====
-    void OpenQuickSettings() {
-        if (quick_panel_ == nullptr) return;
+    // ===== Galaxy Watch Quick Settings Refresh =====
+    void RefreshQuickPanelUI() {
         auto& board = Board::GetInstance();
         int bright = board.GetBacklight() ? board.GetBacklight()->brightness() : 80;
         int vol = board.GetAudioCodec() ? board.GetAudioCodec()->output_volume() : 70;
+        is_muted_ = (vol == 0);
         int batt = 0;
         bool chg = false, dischg = false;
         board.GetBatteryLevel(batt, chg, dischg);
 
-        lv_slider_set_value(bright_slider_, bright, LV_ANIM_OFF);
-        lv_label_set_text_fmt(bright_label_, "밝기  %d%%", bright);
-        lv_slider_set_value(vol_slider_, vol, LV_ANIM_OFF);
-        lv_label_set_text_fmt(vol_label_, "소리  %d%%", vol);
-        lv_label_set_text_fmt(batt_info_label_, "배터리 %d%%%s", batt, chg ? " (충전중)" : "");
+        time_t now = time(nullptr);
+        struct tm tm_now;
+        localtime_r(&now, &tm_now);
+        if (quick_status_lbl_) {
+            if (tm_now.tm_year + 1900 >= 2024) {
+                lv_label_set_text_fmt(quick_status_lbl_, "%02d:%02d  배터리 %d%%%s",
+                                      tm_now.tm_hour, tm_now.tm_min, batt, chg ? "+" : "");
+            } else {
+                lv_label_set_text_fmt(quick_status_lbl_, "배터리 %d%%%s", batt, chg ? " 충전" : "");
+            }
+        }
+        if (bright_slider_) lv_slider_set_value(bright_slider_, bright, LV_ANIM_OFF);
+        if (vol_slider_) lv_slider_set_value(vol_slider_, vol, LV_ANIM_OFF);
+        if (quick_bright_lbl_) lv_label_set_text_fmt(quick_bright_lbl_, "%d%%", bright);
 
+        if (quick_mute_btn_ && quick_mute_lbl_) {
+            lv_label_set_text(quick_mute_lbl_, is_muted_ ? "무음" : "소리");
+            lv_obj_set_style_bg_color(quick_mute_btn_, lv_color_hex(is_muted_ ? 0x591C2B : 0x0C3559), 0);
+            lv_obj_set_style_border_color(quick_mute_btn_, lv_color_hex(is_muted_ ? 0xFB7185 : 0x38BDF8), 0);
+        }
+        if (quick_sleep_btn_ && quick_sleep_lbl_) {
+            lv_label_set_text(quick_sleep_lbl_, sleep_enabled_ ? "절전" : "상시");
+            lv_obj_set_style_bg_color(quick_sleep_btn_, lv_color_hex(sleep_enabled_ ? 0x282159 : 0x1E293B), 0);
+            lv_obj_set_style_border_color(quick_sleep_btn_, lv_color_hex(sleep_enabled_ ? 0x818CF8 : 0x64748B), 0);
+        }
+    }
+
+    void OpenQuickSettings() {
+        if (quick_panel_ == nullptr) return;
+        RefreshQuickPanelUI();
         lv_obj_remove_flag(quick_panel_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_move_foreground(quick_panel_);
     }
@@ -785,7 +976,6 @@ private:
             snprintf(date_buf, sizeof(date_buf), "시간 동기화 대기");
         }
 
-        // Update Analog Hands
         constexpr float kPi = 3.14159265f;
         float sec_ang = (tm_now.tm_sec * 6.0f - 90.0f) * kPi / 180.0f;
         float min_ang = ((tm_now.tm_min + tm_now.tm_sec / 60.0f) * 6.0f - 90.0f) * kPi / 180.0f;
@@ -811,7 +1001,6 @@ private:
         snprintf(mini_buf, sizeof(mini_buf), "%s %s°C", weather_city_.c_str(), weather_temp_.c_str());
         if (clock_analog_mini_lbl_) lv_label_set_text(clock_analog_mini_lbl_, mini_buf);
 
-        // Update Digital Watch Face
         if (clock_dig_time_lbl_) lv_label_set_text_fmt(clock_dig_time_lbl_, "%02d : %02d", tm_now.tm_hour, tm_now.tm_min);
         if (clock_dig_sec_lbl_) lv_label_set_text_fmt(clock_dig_sec_lbl_, "%02d초", tm_now.tm_sec);
         if (clock_dig_date_lbl_) lv_label_set_text(clock_dig_date_lbl_, date_buf);
@@ -902,7 +1091,7 @@ private:
         }
     }
 
-    // ===== Calculator Logic (100% newlib-nano safe, no %f/%g/%lld) =====
+    // ===== Calculator Logic (newlib-nano safe, pure integer formatting) =====
     static std::string UInt64ToStr(uint64_t n) {
         if (n == 0) return "0";
         char tmp[24];
@@ -1007,6 +1196,77 @@ private:
         UpdateCalcUI();
     }
 
+    // ===== Fidget Toys Helpers =====
+    void RefreshBubblesUI() {
+        static const uint32_t kBubColors[7] = {
+            0x5CE1FF, 0xFF6B9D, 0xFFD166, 0x4ADE80, 0xA78BFA, 0x38BDF8, 0xFB7185
+        };
+        for (int i = 0; i < 7; ++i) {
+            if (!bubble_btns_[i]) continue;
+            if (bubble_popped_[i]) {
+                lv_obj_set_style_bg_color(bubble_btns_[i], lv_color_hex(0x0F172A), 0);
+                lv_obj_set_style_border_color(bubble_btns_[i], lv_color_hex(0x334155), 0);
+                lv_obj_set_size(bubble_btns_[i], 68, 68);
+            } else {
+                lv_obj_set_style_bg_color(bubble_btns_[i], lv_color_hex(kBubColors[i]), 0);
+                lv_obj_set_style_border_color(bubble_btns_[i], lv_color_hex(0xFFFFFF), 0);
+                lv_obj_set_size(bubble_btns_[i], 82, 82);
+            }
+        }
+    }
+
+    void RefreshSwitchUI() {
+        uint32_t accent = sw_state_ ? 0xFB7185 : 0x5CE1FF;
+        uint32_t bg = sw_state_ ? 0x4C1D2D : 0x0C3559;
+        if (sw_outer_btn_) {
+            lv_obj_set_style_bg_color(sw_outer_btn_, lv_color_hex(bg), 0);
+            lv_obj_set_style_border_color(sw_outer_btn_, lv_color_hex(accent), 0);
+        }
+        if (sw_cap_) {
+            lv_obj_set_style_bg_color(sw_cap_, lv_color_hex(accent), 0);
+            lv_obj_align(sw_cap_, LV_ALIGN_CENTER, 0, sw_state_ ? 16 : -16);
+        }
+        if (sw_cap_lbl_) lv_label_set_text(sw_cap_lbl_, sw_state_ ? "ON" : "OFF");
+        if (sw_count_lbl_) lv_label_set_text_fmt(sw_count_lbl_, "%d회", sw_clicks_);
+    }
+
+    void RefreshDialUI() {
+        for (int i = 0; i < 12; ++i) {
+            if (!dial_dots_[i]) continue;
+            bool cur = (i == dial_pos_);
+            bool trail = (i == (dial_pos_ + 11) % 12);
+            int sz = cur ? 24 : (trail ? 16 : 12);
+            lv_obj_set_size(dial_dots_[i], sz, sz);
+            lv_obj_set_style_bg_color(dial_dots_[i],
+                                      lv_color_hex(cur ? 0xFFD166 : (trail ? 0x5CE1FF : 0x334155)), 0);
+        }
+        if (dial_center_lbl_) {
+            lv_label_set_text_fmt(dial_center_lbl_, "%d", dial_pos_ + 1);
+        }
+    }
+
+    void SpawnRipple(int x, int y) {
+        RippleSlot& slot = ripples_[ripple_next_ % 3];
+        ripple_next_ = (ripple_next_ + 1) % 3;
+        slot.x = x;
+        slot.y = y;
+        slot.radius = 24;
+        slot.active = true;
+
+        static const uint32_t kRippleCols[3] = {0x5CE1FF, 0xFF6B9D, 0x4ADE80};
+        int zone = (x < 160) ? 0 : (x > 306 ? 2 : 1);
+        if (slot.obj) {
+            lv_obj_set_style_border_color(slot.obj, lv_color_hex(kRippleCols[zone]), 0);
+            lv_obj_set_style_border_opa(slot.obj, LV_OPA_COVER, 0);
+            lv_obj_set_size(slot.obj, slot.radius * 2, slot.radius * 2);
+            lv_obj_set_pos(slot.obj, slot.x - slot.radius, slot.y - slot.radius);
+            lv_obj_remove_flag(slot.obj, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (zone == 0) PlaySfxAsync(kSfxKalimba1View());
+        else if (zone == 1) PlaySfxAsync(kSfxKalimba2View());
+        else PlaySfxAsync(kSfxKalimba3View());
+    }
+
     // ===== Crosshair & Gravitysphere Visuals =====
     void ApplyCrosshairPalette() {
         static const uint32_t kPalettes[4] = {0x5CE1FF, 0x4ADE80, 0xFFD166, 0xFF6B6B};
@@ -1061,13 +1321,14 @@ private:
         }
     }
 
-    // ===== 1-Second Tick (Clock, Alarm, Timer, Poke Auto-Reset) =====
+    // ===== 1-Second Tick =====
     void OnSecondTick() {
         if (active_app_ == kAppNone && top_page_ == kPageClock) {
             UpdateClockUI();
         }
-
-        // Return to neutral face 3.5s after petting/shaking
+        if (IsQuickOpen()) {
+            RefreshQuickPanelUI();
+        }
         if (poke_active_ && (esp_timer_get_time() - last_poke_us_ > 3500000LL)) {
             ClearNativePokeOverlay();
         }
@@ -1089,13 +1350,11 @@ private:
         } else if (timer_done_ && timer_ring_tick_ > 0) {
             timer_ring_tick_--;
             if (timer_ring_tick_ % 2 == 0) {
-                Application::GetInstance().Schedule([]() {
-                    Application::GetInstance().PlaySound(Lang::Sounds::OGG_EXCLAMATION);
-                });
+                PlaySfxAsync(Lang::Sounds::OGG_EXCLAMATION);
             }
         }
 
-        // Native Alarm Check
+        // Native Hardware Alarm Check (works offline too!)
         time_t now = time(nullptr);
         struct tm tm_now;
         localtime_r(&now, &tm_now);
@@ -1115,9 +1374,7 @@ private:
         if (alarm_ringing_) {
             alarm_ring_tick_++;
             if (alarm_ring_tick_ % 2 == 0 && alarm_ring_tick_ <= 60) {
-                Application::GetInstance().Schedule([]() {
-                    Application::GetInstance().PlaySound(Lang::Sounds::OGG_EXCLAMATION);
-                });
+                PlaySfxAsync(Lang::Sounds::OGG_EXCLAMATION);
             }
             if (alarm_ring_tick_ > 60) {
                 alarm_ringing_ = false;
@@ -1126,18 +1383,36 @@ private:
         }
     }
 
-    // ===== 6-Axis IMU Tick (Crosshair / Gravitysphere / Home Shake) =====
-    void OnImuTick() {
+    // ===== 30fps Animation & 6-Axis IMU Tick =====
+    void OnAnimTick() {
+        // 1) Zen Ripple Pond animation
+        if (active_app_ == kAppFidget && fidget_toy_ == kFidgetRipple) {
+            for (int i = 0; i < 3; ++i) {
+                RippleSlot& r = ripples_[i];
+                if (!r.active || !r.obj) continue;
+                r.radius += 9;
+                if (r.radius >= 150) {
+                    r.active = false;
+                    lv_obj_add_flag(r.obj, LV_OBJ_FLAG_HIDDEN);
+                } else {
+                    int opa = 255 - (r.radius * 255) / 150;
+                    lv_obj_set_size(r.obj, r.radius * 2, r.radius * 2);
+                    lv_obj_set_pos(r.obj, r.x - r.radius, r.y - r.radius);
+                    lv_obj_set_style_border_opa(r.obj, static_cast<lv_opa_t>(std::max(0, opa)), 0);
+                }
+            }
+            return;
+        }
+
         if (imu_ == nullptr || !imu_->IsReady()) return;
         float ax = 0.0f, ay = 0.0f, az = 1.0f;
         if (!imu_->ReadAccel(ax, ay, az)) return;
 
+        // 2) Crosshair 6-axis level
         if (active_app_ == kAppCrosshair && ch_bubble_) {
             float tx = std::max(-1.0f, std::min(1.0f, ax));
             float ty = std::max(-1.0f, std::min(1.0f, ay));
-            int px = static_cast<int>(tx * 135.0f);
-            int py = static_cast<int>(ty * 135.0f);
-            lv_obj_align(ch_bubble_, LV_ALIGN_CENTER, px, py);
+            lv_obj_align(ch_bubble_, LV_ALIGN_CENTER, static_cast<int>(tx * 135.0f), static_cast<int>(ty * 135.0f));
             int deg_x = static_cast<int>(std::atan2(ax, std::sqrt(ay * ay + az * az)) * 57.2958f);
             int deg_y = static_cast<int>(std::atan2(ay, std::sqrt(ax * ax + az * az)) * 57.2958f);
             bool level = (std::abs(deg_x) <= 3 && std::abs(deg_y) <= 3);
@@ -1153,13 +1428,13 @@ private:
             return;
         }
 
-        if (active_app_ == kAppGravity && grav_ball_) {
-            // 6-axis gravity ball physics inside circular arena (radius 164px)
+        // 3) Fidget Gravity Ball + Wall Bounce SFX
+        if (active_app_ == kAppFidget && fidget_toy_ == kFidgetGravity && grav_ball_) {
             grav_vx_ = (grav_vx_ + ax * 4.2f) * 0.94f;
             grav_vy_ = (grav_vy_ + ay * 4.2f) * 0.94f;
             grav_x_ += grav_vx_;
             grav_y_ += grav_vy_;
-            constexpr float kMaxR = 162.0f;
+            constexpr float kMaxR = 148.0f;
             float dist = std::sqrt(grav_x_ * grav_x_ + grav_y_ * grav_y_);
             if (dist > kMaxR && dist > 0.001f) {
                 float nx = grav_x_ / dist;
@@ -1168,6 +1443,13 @@ private:
                 grav_y_ = ny * kMaxR;
                 float dot = grav_vx_ * nx + grav_vy_ * ny;
                 if (dot > 0.0f) {
+                    if (dot > 3.2f) {
+                        int64_t now = esp_timer_get_time();
+                        if (now - last_bounce_sfx_us_ > 200000LL) {
+                            last_bounce_sfx_us_ = now;
+                            PlaySfxAsync(kSfxBounceView());
+                        }
+                    }
                     grav_vx_ -= 1.65f * dot * nx;
                     grav_vy_ -= 1.65f * dot * ny;
                 }
@@ -1176,8 +1458,8 @@ private:
             return;
         }
 
-        // Home Companion Shake Reaction (cute dizzy chirp + surprised/angry face)
-        if (active_app_ == kAppNone && top_page_ == kPageHome && !IsQuickOpen() && !IsCardOpen()) {
+        // 4) Home Companion Shake Reaction
+        if (active_app_ == kAppNone && top_page_ == kPageHome && !IsQuickOpen() && !IsFlashlightOpen() && !IsCardOpen()) {
             float mag = std::sqrt(ax * ax + ay * ay + az * az);
             int64_t now = esp_timer_get_time();
             if (mag > 2.15f && (now - last_shake_us_ > 2800000LL) &&
@@ -1218,7 +1500,6 @@ private:
             self->UpdateClockUI();
         }, LV_EVENT_SHORT_CLICKED, this);
 
-        // Outer neon watch bezel ring
         lv_obj_t* bezel = lv_obj_create(clock_panel_);
         lv_obj_set_size(bezel, 444, 444);
         lv_obj_set_style_radius(bezel, LV_RADIUS_CIRCLE, 0);
@@ -1228,19 +1509,16 @@ private:
         lv_obj_remove_flag(bezel, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_align(bezel, LV_ALIGN_CENTER, 0, 0);
 
-        // --- Analog Watch Face ---
         clock_analog_box_ = lv_obj_create(clock_panel_);
         lv_obj_remove_style_all(clock_analog_box_);
         lv_obj_set_size(clock_analog_box_, LV_HOR_RES, LV_VER_RES);
         lv_obj_remove_flag(clock_analog_box_, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_align(clock_analog_box_, LV_ALIGN_CENTER, 0, 0);
 
-        // 12 Hour Markers
         constexpr float kPi = 3.14159265f;
         for (int i = 0; i < 12; ++i) {
             float ang = (i * 30.0f - 90.0f) * kPi / 180.0f;
             bool major = (i % 3 == 0);
-            int r = 196;
             lv_obj_t* dot = lv_obj_create(clock_analog_box_);
             lv_obj_remove_style_all(dot);
             int sz = major ? 12 : 6;
@@ -1249,7 +1527,7 @@ private:
             lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
             lv_obj_set_style_bg_color(dot, lv_color_hex(major ? 0x5CE1FF : 0x475569), 0);
             lv_obj_align(dot, LV_ALIGN_CENTER,
-                         static_cast<int>(cosf(ang) * r), static_cast<int>(sinf(ang) * r));
+                         static_cast<int>(cosf(ang) * 196.0f), static_cast<int>(sinf(ang) * 196.0f));
         }
 
         clock_analog_date_lbl_ = lv_label_create(clock_analog_box_);
@@ -1282,7 +1560,6 @@ private:
         lv_obj_set_style_bg_opa(hub, LV_OPA_COVER, 0);
         lv_obj_align(hub, LV_ALIGN_CENTER, 0, 0);
 
-        // --- Digital Watch Face ---
         clock_digital_box_ = lv_obj_create(clock_panel_);
         lv_obj_remove_style_all(clock_digital_box_);
         lv_obj_set_size(clock_digital_box_, LV_HOR_RES, LV_VER_RES);
@@ -1327,7 +1604,7 @@ private:
             const char* name;
             uint32_t bg;
             uint32_t border;
-            int app_id; // positive = NativeApp, -1 = Home Poke
+            int app_id;  // >0 NativeApp, -1 Home Poke, -2 Coupang Card
         };
         static const AppTile kTiles[9] = {
             {"날씨",   0x0C3559, 0x38BDF8, kAppWeather},
@@ -1336,9 +1613,9 @@ private:
             {"타이머", 0x0D4542, 0x2DD4BF, kAppTimer},
             {"계산기", 0x52360D, 0xFBBF24, kAppCalc},
             {"수평계", 0x0B3D4F, 0x5CE1FF, kAppCrosshair},
-            {"자이로", 0x3A1D5C, 0xC084FC, kAppGravity},
+            {"피젯",   0x3A1D5C, 0xC084FC, kAppFidget},
             {"톡톡",   0x591C43, 0xF472B6, -1},
-            {"설정",   0x1E293B, 0x94A3B8, kAppSettings},
+            {"쿠팡",   0x0E3A5C, 0x60A5FA, -2},
         };
 
         for (int i = 0; i < 9; ++i) {
@@ -1372,6 +1649,8 @@ private:
                 if (id == -1) {
                     self->GoToTopPage(kPageHome);
                     self->TriggerNativeReaction("winking", kSfxNoseView());
+                } else if (id == -2) {
+                    self->ShowCardByName("coupang");
                 } else {
                     self->OpenApp(static_cast<NativeApp>(id));
                 }
@@ -1386,6 +1665,206 @@ private:
         lv_obj_add_flag(launcher_panel_, LV_OBJ_FLAG_HIDDEN);
     }
 
+    void BuildFidgetHubView(lv_obj_t* parent) {
+        fidget_title_lbl_ = lv_label_create(parent);
+        lv_label_set_text(fidget_title_lbl_, "뽁뽁이");
+        lv_obj_set_style_text_color(fidget_title_lbl_, lv_color_hex(0xC084FC), 0);
+        lv_obj_align(fidget_title_lbl_, LV_ALIGN_TOP_MID, 0, 26);
+
+        fidget_dots_lbl_ = lv_label_create(parent);
+        lv_label_set_text(fidget_dots_lbl_, "● ○ ○ ○ ○");
+        lv_obj_set_style_text_color(fidget_dots_lbl_, lv_color_hex(0x94A3B8), 0);
+        lv_obj_align(fidget_dots_lbl_, LV_ALIGN_BOTTOM_MID, 0, -24);
+
+        auto make_sub = [&]() -> lv_obj_t* {
+            lv_obj_t* p = lv_obj_create(parent);
+            lv_obj_remove_style_all(p);
+            lv_obj_set_size(p, LV_HOR_RES, 356);
+            lv_obj_align(p, LV_ALIGN_CENTER, 0, 0);
+            lv_obj_add_flag(p, LV_OBJ_FLAG_GESTURE_BUBBLE);
+            lv_obj_add_flag(p, LV_OBJ_FLAG_HIDDEN);
+            return p;
+        };
+
+        // ---- Toy 0: Bubble Pop (7 circular glossy bubbles) ----
+        fidget_panels_[kFidgetBubble] = make_sub();
+        constexpr float kPi = 3.14159265f;
+        for (int i = 0; i < 7; ++i) {
+            int bx = 0, by = 0;
+            if (i > 0) {
+                float ang = ((i - 1) * 60.0f - 90.0f) * kPi / 180.0f;
+                bx = static_cast<int>(cosf(ang) * 104.0f);
+                by = static_cast<int>(sinf(ang) * 104.0f);
+            }
+            lv_obj_t* b = lv_button_create(fidget_panels_[kFidgetBubble]);
+            lv_obj_set_size(b, 82, 82);
+            lv_obj_set_style_radius(b, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_border_width(b, 3, 0);
+            lv_obj_set_style_shadow_width(b, 0, 0);
+            lv_obj_add_flag(b, LV_OBJ_FLAG_GESTURE_BUBBLE);
+            lv_obj_align(b, LV_ALIGN_CENTER, bx, by);
+            lv_obj_set_user_data(b, reinterpret_cast<void*>(static_cast<intptr_t>(i)));
+            lv_obj_add_event_cb(b, [](lv_event_t* e) {
+                auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+                if (esp_timer_get_time() - self->last_gesture_us_ < 250000) return;
+                int idx = static_cast<int>(reinterpret_cast<intptr_t>(lv_obj_get_user_data(lv_event_get_target_obj(e))));
+                if (idx < 0 || idx >= 7) return;
+                if (!self->bubble_popped_[idx]) {
+                    self->bubble_popped_[idx] = true;
+                    bool all_done = true;
+                    for (int k = 0; k < 7; ++k) if (!self->bubble_popped_[k]) all_done = false;
+                    if (all_done) {
+                        PlaySfxAsync(kSfxBubbleDoneView());
+                        for (int k = 0; k < 7; ++k) self->bubble_popped_[k] = false;
+                    } else {
+                        PlaySfxAsync(kSfxBubblePopView());
+                    }
+                    self->RefreshBubblesUI();
+                } else {
+                    // Tapping popped bubble brings it back with a tiny click
+                    self->bubble_popped_[idx] = false;
+                    PlaySfxAsync(kSfxDialTickView());
+                    self->RefreshBubblesUI();
+                }
+            }, LV_EVENT_CLICKED, this);
+            bubble_btns_[i] = b;
+        }
+        RefreshBubblesUI();
+
+        // ---- Toy 1: Mechanical Click Switch ----
+        fidget_panels_[kFidgetSwitch] = make_sub();
+        sw_outer_btn_ = lv_button_create(fidget_panels_[kFidgetSwitch]);
+        lv_obj_set_size(sw_outer_btn_, 168, 210);
+        lv_obj_set_style_radius(sw_outer_btn_, 44, 0);
+        lv_obj_set_style_border_width(sw_outer_btn_, 4, 0);
+        lv_obj_set_style_shadow_width(sw_outer_btn_, 0, 0);
+        lv_obj_add_flag(sw_outer_btn_, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        lv_obj_align(sw_outer_btn_, LV_ALIGN_CENTER, 0, -16);
+        lv_obj_add_event_cb(sw_outer_btn_, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            if (esp_timer_get_time() - self->last_gesture_us_ < 250000) return;
+            self->sw_state_ = !self->sw_state_;
+            self->sw_clicks_++;
+            PlaySfxAsync(self->sw_state_ ? kSfxClickOnView() : kSfxClickOffView());
+            self->RefreshSwitchUI();
+        }, LV_EVENT_CLICKED, this);
+
+        sw_cap_ = lv_obj_create(sw_outer_btn_);
+        lv_obj_remove_style_all(sw_cap_);
+        lv_obj_set_size(sw_cap_, 124, 118);
+        lv_obj_set_style_radius(sw_cap_, 32, 0);
+        lv_obj_set_style_bg_opa(sw_cap_, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(sw_cap_, LV_OBJ_FLAG_CLICKABLE);
+        sw_cap_lbl_ = lv_label_create(sw_cap_);
+        lv_obj_set_style_text_color(sw_cap_lbl_, lv_color_hex(0x0B0F1A), 0);
+        lv_obj_center(sw_cap_lbl_);
+
+        sw_count_lbl_ = lv_label_create(fidget_panels_[kFidgetSwitch]);
+        lv_obj_set_style_text_color(sw_count_lbl_, lv_color_hex(0x94A3B8), 0);
+        lv_obj_align(sw_count_lbl_, LV_ALIGN_BOTTOM_MID, 0, -12);
+        RefreshSwitchUI();
+
+        // ---- Toy 2: Rotary Click Dial (12 detents) ----
+        fidget_panels_[kFidgetDial] = make_sub();
+        lv_obj_t* dial_ring = lv_obj_create(fidget_panels_[kFidgetDial]);
+        lv_obj_remove_style_all(dial_ring);
+        lv_obj_set_size(dial_ring, 290, 290);
+        lv_obj_set_style_radius(dial_ring, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_border_width(dial_ring, 3, 0);
+        lv_obj_set_style_border_color(dial_ring, lv_color_hex(0x1E293B), 0);
+        lv_obj_remove_flag(dial_ring, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_align(dial_ring, LV_ALIGN_CENTER, 0, 0);
+
+        for (int i = 0; i < 12; ++i) {
+            float ang = (i * 30.0f - 90.0f) * kPi / 180.0f;
+            lv_obj_t* d = lv_obj_create(fidget_panels_[kFidgetDial]);
+            lv_obj_remove_style_all(d);
+            lv_obj_set_size(d, 14, 14);
+            lv_obj_set_style_radius(d, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_opa(d, LV_OPA_COVER, 0);
+            lv_obj_remove_flag(d, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_align(d, LV_ALIGN_CENTER,
+                         static_cast<int>(cosf(ang) * 145.0f), static_cast<int>(sinf(ang) * 145.0f));
+            dial_dots_[i] = d;
+        }
+        lv_obj_t* dial_btn = CreateRoundToggle(fidget_panels_[kFidgetDial], "1", 142, 0x0F172A, 0x5CE1FF, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            if (esp_timer_get_time() - self->last_gesture_us_ < 250000) return;
+            self->dial_pos_ = (self->dial_pos_ + 1) % 12;
+            if (self->dial_pos_ == 0) {
+                self->dial_turns_++;
+                PlaySfxAsync(kSfxBubbleDoneView());
+            } else {
+                PlaySfxAsync(kSfxDialTickView());
+            }
+            self->RefreshDialUI();
+        }, this, &dial_center_lbl_);
+        lv_obj_align(dial_btn, LV_ALIGN_CENTER, 0, 0);
+        RefreshDialUI();
+
+        // ---- Toy 3: Zen Ripple Pond ----
+        fidget_panels_[kFidgetRipple] = make_sub();
+        lv_obj_add_flag(fidget_panels_[kFidgetRipple], LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(fidget_panels_[kFidgetRipple], [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            if (esp_timer_get_time() - self->last_gesture_us_ < 250000) return;
+            lv_indev_t* indev = lv_indev_active();
+            if (!indev) return;
+            lv_point_t pt;
+            lv_indev_get_point(indev, &pt);
+            int local_y = std::max(20, std::min(336, static_cast<int>(pt.y) - 55));
+            self->SpawnRipple(static_cast<int>(pt.x), local_y);
+        }, LV_EVENT_SHORT_CLICKED, this);
+
+        lv_obj_t* rip_hint = lv_label_create(fidget_panels_[kFidgetRipple]);
+        lv_label_set_text(rip_hint, "화면을 톡톡 눌러봐");
+        lv_obj_set_style_text_color(rip_hint, lv_color_hex(0x475569), 0);
+        lv_obj_align(rip_hint, LV_ALIGN_CENTER, 0, 0);
+
+        for (int i = 0; i < 3; ++i) {
+            lv_obj_t* rg = lv_obj_create(fidget_panels_[kFidgetRipple]);
+            lv_obj_remove_style_all(rg);
+            lv_obj_set_size(rg, 40, 40);
+            lv_obj_set_style_radius(rg, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_border_width(rg, 4, 0);
+            lv_obj_remove_flag(rg, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_add_flag(rg, LV_OBJ_FLAG_HIDDEN);
+            ripples_[i].obj = rg;
+            ripples_[i].active = false;
+        }
+
+        // ---- Toy 4: Gravity Ball (6-Axis + Bounce SFX) ----
+        fidget_panels_[kFidgetGravity] = make_sub();
+        lv_obj_add_flag(fidget_panels_[kFidgetGravity], LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(fidget_panels_[kFidgetGravity], [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            if (esp_timer_get_time() - self->last_gesture_us_ < 250000) return;
+            self->grav_color_idx_ = (self->grav_color_idx_ + 1) % 5;
+            PlaySfxAsync(kSfxDialTickView());
+            self->ApplyGravityColor();
+        }, LV_EVENT_SHORT_CLICKED, this);
+
+        grav_ring_ = lv_obj_create(fidget_panels_[kFidgetGravity]);
+        lv_obj_remove_style_all(grav_ring_);
+        lv_obj_set_size(grav_ring_, 344, 344);
+        lv_obj_set_style_radius(grav_ring_, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_border_width(grav_ring_, 5, 0);
+        lv_obj_set_style_border_opa(grav_ring_, LV_OPA_70, 0);
+        lv_obj_remove_flag(grav_ring_, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_align(grav_ring_, LV_ALIGN_CENTER, 0, 0);
+
+        grav_ball_ = lv_obj_create(fidget_panels_[kFidgetGravity]);
+        lv_obj_remove_style_all(grav_ball_);
+        lv_obj_set_size(grav_ball_, 46, 46);
+        lv_obj_set_style_radius(grav_ball_, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_opa(grav_ball_, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(grav_ball_, 4, 0);
+        lv_obj_set_style_border_color(grav_ball_, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_remove_flag(grav_ball_, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_align(grav_ball_, LV_ALIGN_CENTER, 0, 0);
+        ApplyGravityColor();
+    }
+
     void BuildAppPanel(lv_obj_t* screen) {
         app_panel_ = lv_obj_create(screen);
         MakeFullscreenPanel(app_panel_, 0x000000);
@@ -1397,7 +1876,7 @@ private:
             return v;
         };
 
-        // ---- 1. Native Weather View ----
+        // ---- 1. Weather ----
         app_weather_view_ = make_view(0x061024);
         weather_city_lbl_ = lv_label_create(app_weather_view_);
         lv_obj_set_style_text_color(weather_city_lbl_, lv_color_hex(0x93C5FD), 0);
@@ -1433,10 +1912,10 @@ private:
         lv_obj_set_style_text_color(weather_time_lbl_, lv_color_hex(0x64748B), 0);
         lv_obj_align(weather_time_lbl_, LV_ALIGN_BOTTOM_MID, 0, -22);
 
-        // ---- 2. Native Schedule View ----
+        // ---- 2. Schedule (includes voice alarms/reminders) ----
         app_schedule_view_ = make_view(0x0D0A24);
         lv_obj_t* shdr = lv_label_create(app_schedule_view_);
-        lv_label_set_text(shdr, "오늘 일정");
+        lv_label_set_text(shdr, "일정 · 알림");
         lv_obj_set_style_text_color(shdr, lv_color_hex(0xC4B5FD), 0);
         lv_obj_align(shdr, LV_ALIGN_TOP_MID, 0, 38);
 
@@ -1464,7 +1943,7 @@ private:
         }, this);
         lv_obj_align(sref, LV_ALIGN_BOTTOM_MID, 0, -48);
 
-        // ---- 3. Native Alarm View ----
+        // ---- 3. Alarm ----
         app_alarm_view_ = make_view(0x140812);
         lv_obj_t* ahdr = lv_label_create(app_alarm_view_);
         lv_label_set_text(ahdr, "알람");
@@ -1487,6 +1966,7 @@ private:
                 self->alarm_hour_ = (self->alarm_hour_ + dh_v + 24) % 24;
                 self->alarm_min_ = (self->alarm_min_ + dm_v + 60) % 60;
                 self->alarm_last_fired_min_ = -1;
+                PlaySfxAsync(kSfxDialTickView());
                 self->UpdateAlarmUI();
             }, this);
             int packed = ((dh + 10) << 8) | ((dm + 60) & 0xFF);
@@ -1510,6 +1990,7 @@ private:
             self->alarm_enabled_ = lv_obj_has_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
             self->alarm_ringing_ = false;
             self->alarm_last_fired_min_ = -1;
+            PlaySfxAsync(self->alarm_enabled_ ? kSfxClickOnView() : kSfxClickOffView());
             self->UpdateAlarmUI();
         }, LV_EVENT_VALUE_CHANGED, this);
 
@@ -1521,7 +2002,7 @@ private:
         lv_obj_align(alarm_stop_btn_, LV_ALIGN_BOTTOM_MID, 0, -44);
         lv_obj_add_flag(alarm_stop_btn_, LV_OBJ_FLAG_HIDDEN);
 
-        // ---- 4. Native Circular Timer View ----
+        // ---- 4. Timer ----
         app_timer_view_ = make_view(0x041214);
         timer_arc_ = lv_arc_create(app_timer_view_);
         lv_obj_set_size(timer_arc_, 432, 432);
@@ -1556,6 +2037,7 @@ private:
             self->timer_done_ = false;
             self->timer_remain_sec_ += 60;
             if (self->timer_remain_sec_ > self->timer_total_sec_) self->timer_total_sec_ = self->timer_remain_sec_;
+            PlaySfxAsync(kSfxDialTickView());
             self->UpdateTimerUI();
         });
         add_t_btn("+5분", 0, 8, 96, 0x16333B, 0x2DD4BF, [](lv_event_t* e) {
@@ -1563,6 +2045,7 @@ private:
             self->timer_done_ = false;
             self->timer_remain_sec_ += 300;
             if (self->timer_remain_sec_ > self->timer_total_sec_) self->timer_total_sec_ = self->timer_remain_sec_;
+            PlaySfxAsync(kSfxDialTickView());
             self->UpdateTimerUI();
         });
         add_t_btn("+10분", 104, 8, 96, 0x16333B, 0x2DD4BF, [](lv_event_t* e) {
@@ -1570,6 +2053,7 @@ private:
             self->timer_done_ = false;
             self->timer_remain_sec_ += 600;
             if (self->timer_remain_sec_ > self->timer_total_sec_) self->timer_total_sec_ = self->timer_remain_sec_;
+            PlaySfxAsync(kSfxDialTickView());
             self->UpdateTimerUI();
         });
         add_t_btn("시작", -68, 76, 128, 0x0284C7, 0x7DD3FC, [](lv_event_t* e) {
@@ -1580,6 +2064,7 @@ private:
             }
             self->timer_done_ = false;
             self->timer_running_ = !self->timer_running_;
+            PlaySfxAsync(self->timer_running_ ? kSfxClickOnView() : kSfxClickOffView());
             self->UpdateTimerUI();
         }, &timer_start_lbl_);
         add_t_btn("초기화", 68, 76, 118, 0x3F1D28, 0xF87171, [](lv_event_t* e) {
@@ -1588,10 +2073,11 @@ private:
             self->timer_done_ = false;
             self->timer_remain_sec_ = 0;
             self->timer_total_sec_ = 0;
+            PlaySfxAsync(kSfxClickOffView());
             self->UpdateTimerUI();
         });
 
-        // ---- 5. Native Calculator View (4x5 circular-safe layout) ----
+        // ---- 5. Calculator ----
         app_calc_view_ = make_view(0x05070B);
         calc_expr_lbl_ = lv_label_create(app_calc_view_);
         lv_obj_set_style_text_color(calc_expr_lbl_, lv_color_hex(0x94A3B8), 0);
@@ -1619,13 +2105,8 @@ private:
                 int bw = (r == 4 && c == 0) ? 116 : 66;
                 int bh = 46;
                 int x_off = 0;
-                if (r < 4) {
-                    x_off = (c - 1) * 74 - 37; // -111, -37, +37, +111
-                } else {
-                    if (c == 0) x_off = -74;
-                    else if (c == 1) x_off = 22;
-                    else x_off = 96;
-                }
+                if (r < 4) x_off = (c - 1) * 74 - 37;
+                else x_off = (c == 0) ? -74 : ((c == 1) ? 22 : 96);
                 int y_pos = 122 + r * 54;
                 bool is_op = (k[0] == '/' || k[0] == 'x' || k[0] == '-' || k[0] == '+');
                 bool is_eq = (k[0] == '=');
@@ -1648,13 +2129,14 @@ private:
             }
         }
 
-        // ---- 6. Native Crosshair & 6-Axis Level View ----
+        // ---- 6. Crosshair ----
         app_crosshair_view_ = make_view(0x000000);
         lv_obj_add_flag(app_crosshair_view_, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(app_crosshair_view_, [](lv_event_t* e) {
             auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
             if (esp_timer_get_time() - self->last_gesture_us_ < 300000) return;
             self->ch_palette_idx_ = (self->ch_palette_idx_ + 1) % 4;
+            PlaySfxAsync(kSfxDialTickView());
             self->ApplyCrosshairPalette();
         }, LV_EVENT_SHORT_CLICKED, this);
 
@@ -1702,41 +2184,11 @@ private:
         lv_obj_set_style_text_color(ch_angle_lbl_, lv_color_hex(0xE2E8F0), 0);
         lv_obj_align(ch_angle_lbl_, LV_ALIGN_BOTTOM_MID, 0, -34);
 
-        // ---- 7. Native Gravitysphere View ----
-        app_gravity_view_ = make_view(0x000000);
-        lv_obj_add_flag(app_gravity_view_, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(app_gravity_view_, [](lv_event_t* e) {
-            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
-            if (esp_timer_get_time() - self->last_gesture_us_ < 300000) return;
-            self->grav_color_idx_ = (self->grav_color_idx_ + 1) % 5;
-            self->ApplyGravityColor();
-        }, LV_EVENT_SHORT_CLICKED, this);
+        // ---- 7. Digital Fidget Hub (5 Toys!) ----
+        app_fidget_view_ = make_view(0x04060D);
+        BuildFidgetHubView(app_fidget_view_);
 
-        grav_ring_ = lv_obj_create(app_gravity_view_);
-        lv_obj_remove_style_all(grav_ring_);
-        lv_obj_set_size(grav_ring_, 380, 380);
-        lv_obj_set_style_radius(grav_ring_, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_border_width(grav_ring_, 5, 0);
-        lv_obj_set_style_border_opa(grav_ring_, LV_OPA_70, 0);
-        lv_obj_remove_flag(grav_ring_, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_align(grav_ring_, LV_ALIGN_CENTER, 0, 0);
-
-        grav_ball_ = lv_obj_create(app_gravity_view_);
-        lv_obj_remove_style_all(grav_ball_);
-        lv_obj_set_size(grav_ball_, 48, 48);
-        lv_obj_set_style_radius(grav_ball_, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_opa(grav_ball_, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(grav_ball_, 4, 0);
-        lv_obj_set_style_border_color(grav_ball_, lv_color_hex(0xFFFFFF), 0);
-        lv_obj_remove_flag(grav_ball_, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_align(grav_ball_, LV_ALIGN_CENTER, 0, 0);
-
-        grav_hint_lbl_ = lv_label_create(app_gravity_view_);
-        lv_label_set_text(grav_hint_lbl_, "기울여 봐!");
-        lv_obj_set_style_text_color(grav_hint_lbl_, lv_color_hex(0x94A3B8), 0);
-        lv_obj_align(grav_hint_lbl_, LV_ALIGN_BOTTOM_MID, 0, -28);
-
-        // ---- 8. Native Settings View ----
+        // ---- 8. Settings (Accessible ONLY from Galaxy Watch Quick Panel!) ----
         app_settings_view_ = make_view(0x080B14);
         lv_obj_t* sethdr = lv_label_create(app_settings_view_);
         lv_label_set_text(sethdr, "설정");
@@ -1751,7 +2203,6 @@ private:
         lv_obj_set_style_text_color(set_imu_lbl_, lv_color_hex(0x5CE1FF), 0);
         lv_obj_align(set_imu_lbl_, LV_ALIGN_TOP_MID, 0, 114);
 
-        // Brightness row
         set_bright_lbl_ = lv_label_create(app_settings_view_);
         lv_obj_set_style_text_color(set_bright_lbl_, lv_color_hex(0xFFFFFF), 0);
         lv_obj_align(set_bright_lbl_, LV_ALIGN_TOP_MID, 0, 168);
@@ -1780,7 +2231,6 @@ private:
         }, this);
         lv_obj_align(b_up, LV_ALIGN_TOP_MID, 124, 160);
 
-        // Volume row
         set_vol_lbl_ = lv_label_create(app_settings_view_);
         lv_obj_set_style_text_color(set_vol_lbl_, lv_color_hex(0xFFFFFF), 0);
         lv_obj_align(set_vol_lbl_, LV_ALIGN_TOP_MID, 0, 224);
@@ -1809,7 +2259,6 @@ private:
         }, this);
         lv_obj_align(v_up, LV_ALIGN_TOP_MID, 124, 216);
 
-        // Auto-sleep toggle row
         lv_obj_t* slp_lbl = lv_label_create(app_settings_view_);
         lv_label_set_text(slp_lbl, "자동절전");
         lv_obj_set_style_text_color(slp_lbl, lv_color_hex(0xCBD5E1), 0);
@@ -1828,94 +2277,145 @@ private:
             }
         }, LV_EVENT_VALUE_CHANGED, this);
 
-        // Bottom action buttons
-        lv_obj_t* cp_btn = CreatePillBtn(app_settings_view_, "쿠팡", 96, 46, 0x0369A1, 0x38BDF8, [](lv_event_t* e) {
-            static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->ShowCardByName("coupang");
+        lv_obj_t* wf_btn = CreatePillBtn(app_settings_view_, "Wi-Fi 변경", 142, 48, 0x1E3A8A, 0x60A5FA, [](lv_event_t* e) {
+            static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->TriggerWifiConfig();
         }, this);
-        lv_obj_align(cp_btn, LV_ALIGN_BOTTOM_MID, -102, -62);
+        lv_obj_align(wf_btn, LV_ALIGN_BOTTOM_MID, -78, -58);
 
-        lv_obj_t* wf_btn = CreatePillBtn(app_settings_view_, "Wi-Fi", 96, 46, 0x1E3A8A, 0x60A5FA, [](lv_event_t* e) {
-            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
-            if (self->on_wifi_reset_) {
-                auto cb = self->on_wifi_reset_;
-                Application::GetInstance().Schedule([cb]() { cb(); });
-            }
-        }, this);
-        lv_obj_align(wf_btn, LV_ALIGN_BOTTOM_MID, 0, -62);
-
-        lv_obj_t* rb_btn = CreatePillBtn(app_settings_view_, "재부팅", 96, 46, 0x7F1D1D, 0xF87171, [](lv_event_t* e) {
+        lv_obj_t* rb_btn = CreatePillBtn(app_settings_view_, "재부팅", 122, 48, 0x7F1D1D, 0xF87171, [](lv_event_t* e) {
             Application::GetInstance().Schedule([]() { Application::GetInstance().Reboot(); });
         }, this);
-        lv_obj_align(rb_btn, LV_ALIGN_BOTTOM_MID, 102, -62);
+        lv_obj_align(rb_btn, LV_ALIGN_BOTTOM_MID, 76, -58);
 
         lv_obj_add_flag(app_panel_, LV_OBJ_FLAG_HIDDEN);
     }
 
+    // ===== Galaxy Watch Style Quick Panel (Swipe Down from top) =====
     void BuildQuickSettingsPanel(lv_obj_t* screen) {
         quick_panel_ = lv_obj_create(screen);
-        MakeFullscreenPanel(quick_panel_, 0x090C14);
+        MakeFullscreenPanel(quick_panel_, 0x070A12);
 
-        batt_info_label_ = lv_label_create(quick_panel_);
-        lv_obj_set_style_text_color(batt_info_label_, lv_color_hex(0x4ADE80), 0);
-        lv_label_set_text(batt_info_label_, "배터리 --%");
-        lv_obj_align(batt_info_label_, LV_ALIGN_TOP_MID, 0, 38);
+        // Top curved status bar (time + battery)
+        quick_status_lbl_ = lv_label_create(quick_panel_);
+        lv_obj_set_style_text_color(quick_status_lbl_, lv_color_hex(0x4ADE80), 0);
+        lv_label_set_text(quick_status_lbl_, "배터리 --%");
+        lv_obj_align(quick_status_lbl_, LV_ALIGN_TOP_MID, 0, 26);
 
-        bright_label_ = lv_label_create(quick_panel_);
-        lv_obj_set_style_text_color(bright_label_, lv_color_hex(0xFFFFFF), 0);
-        lv_label_set_text(bright_label_, "밝기  80%");
-        lv_obj_align(bright_label_, LV_ALIGN_TOP_MID, 0, 92);
+        // Row 1 (y = -76): Flashlight | Mute/Sound | Auto-Sleep
+        quick_torch_btn_ = CreateRoundToggle(quick_panel_, "손전등", 84, 0x423009, 0xFBBF24, [](lv_event_t* e) {
+            static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->OpenFlashlight();
+        }, this);
+        lv_obj_align(quick_torch_btn_, LV_ALIGN_CENTER, -98, -76);
 
+        quick_mute_btn_ = CreateRoundToggle(quick_panel_, "소리", 84, 0x0C3559, 0x38BDF8, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            auto* codec = Board::GetInstance().GetAudioCodec();
+            if (!codec) return;
+            int cur = codec->output_volume();
+            int next = 0;
+            if (cur > 0) {
+                self->prev_volume_ = cur;
+                next = 0;
+            } else {
+                next = (self->prev_volume_ > 0) ? self->prev_volume_ : 70;
+            }
+            Application::GetInstance().Schedule([next]() {
+                if (auto* c = Board::GetInstance().GetAudioCodec()) c->SetOutputVolume(next);
+            });
+            self->is_muted_ = (next == 0);
+            if (self->vol_slider_) lv_slider_set_value(self->vol_slider_, next, LV_ANIM_OFF);
+            if (self->quick_mute_lbl_) lv_label_set_text(self->quick_mute_lbl_, self->is_muted_ ? "무음" : "소리");
+            lv_obj_set_style_bg_color(self->quick_mute_btn_, lv_color_hex(self->is_muted_ ? 0x591C2B : 0x0C3559), 0);
+            lv_obj_set_style_border_color(self->quick_mute_btn_, lv_color_hex(self->is_muted_ ? 0xFB7185 : 0x38BDF8), 0);
+            if (next > 0) PlaySfxAsync(kSfxClickOnView());
+        }, this, &quick_mute_lbl_);
+        lv_obj_align(quick_mute_btn_, LV_ALIGN_CENTER, 0, -76);
+
+        quick_sleep_btn_ = CreateRoundToggle(quick_panel_, "절전", 84, 0x282159, 0x818CF8, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            self->sleep_enabled_ = !self->sleep_enabled_;
+            if (self->on_sleep_toggle_) {
+                bool en = self->sleep_enabled_;
+                auto cb = self->on_sleep_toggle_;
+                Application::GetInstance().Schedule([cb, en]() { cb(en); });
+            }
+            PlaySfxAsync(self->sleep_enabled_ ? kSfxClickOnView() : kSfxClickOffView());
+            self->RefreshQuickPanelUI();
+        }, this, &quick_sleep_lbl_);
+        lv_obj_align(quick_sleep_btn_, LV_ALIGN_CENTER, 98, -76);
+
+        // Row 2 (y = 20): Brightness Step | Wi-Fi | Settings
+        quick_bright_btn_ = CreateRoundToggle(quick_panel_, "80%", 84, 0x0D4542, 0x2DD4BF, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            auto* bl = Board::GetInstance().GetBacklight();
+            int cur = bl ? bl->brightness() : 80;
+            int next = (cur < 45) ? 65 : ((cur < 85) ? 100 : 30);
+            Application::GetInstance().Schedule([next]() {
+                if (auto* b = Board::GetInstance().GetBacklight()) b->SetBrightness(next);
+            });
+            if (self->bright_slider_) lv_slider_set_value(self->bright_slider_, next, LV_ANIM_OFF);
+            if (self->quick_bright_lbl_) lv_label_set_text_fmt(self->quick_bright_lbl_, "%d%%", next);
+            PlaySfxAsync(kSfxDialTickView());
+        }, this, &quick_bright_lbl_);
+        lv_obj_align(quick_bright_btn_, LV_ALIGN_CENTER, -98, 20);
+
+        lv_obj_t* q_wifi = CreateRoundToggle(quick_panel_, "Wi-Fi", 84, 0x1E3A8A, 0x60A5FA, [](lv_event_t* e) {
+            static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->TriggerWifiConfig();
+        }, this);
+        lv_obj_align(q_wifi, LV_ALIGN_CENTER, 0, 20);
+
+        lv_obj_t* q_set = CreateRoundToggle(quick_panel_, "설정", 84, 0x1E293B, 0x94A3B8, [](lv_event_t* e) {
+            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
+            self->CloseQuickSettings();
+            self->OpenApp(kAppSettings);
+        }, this);
+        lv_obj_align(q_set, LV_ALIGN_CENTER, 98, 20);
+
+        // Compact bottom sliders (Brightness + Volume)
         bright_slider_ = lv_slider_create(quick_panel_);
-        lv_obj_set_size(bright_slider_, 270, 24);
+        lv_obj_set_size(bright_slider_, 240, 18);
         lv_slider_set_range(bright_slider_, 10, 100);
-        lv_obj_align(bright_slider_, LV_ALIGN_TOP_MID, 0, 134);
+        lv_obj_set_style_bg_color(bright_slider_, lv_color_hex(0x2DD4BF), LV_PART_INDICATOR);
+        lv_obj_align(bright_slider_, LV_ALIGN_TOP_MID, 0, 326);
         lv_obj_add_event_cb(bright_slider_, [](lv_event_t* e) {
             auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
             int val = lv_slider_get_value(lv_event_get_target_obj(e));
-            lv_label_set_text_fmt(self->bright_label_, "밝기  %d%%", val);
+            if (self->quick_bright_lbl_) lv_label_set_text_fmt(self->quick_bright_lbl_, "%d%%", val);
             Application::GetInstance().Schedule([val]() {
                 if (auto* bl = Board::GetInstance().GetBacklight()) bl->SetBrightness(val);
             });
         }, LV_EVENT_VALUE_CHANGED, this);
 
-        vol_label_ = lv_label_create(quick_panel_);
-        lv_obj_set_style_text_color(vol_label_, lv_color_hex(0xFFFFFF), 0);
-        lv_label_set_text(vol_label_, "소리  70%");
-        lv_obj_align(vol_label_, LV_ALIGN_TOP_MID, 0, 192);
-
         vol_slider_ = lv_slider_create(quick_panel_);
-        lv_obj_set_size(vol_slider_, 270, 24);
+        lv_obj_set_size(vol_slider_, 240, 18);
         lv_slider_set_range(vol_slider_, 0, 100);
-        lv_obj_align(vol_slider_, LV_ALIGN_TOP_MID, 0, 234);
+        lv_obj_set_style_bg_color(vol_slider_, lv_color_hex(0x38BDF8), LV_PART_INDICATOR);
+        lv_obj_align(vol_slider_, LV_ALIGN_TOP_MID, 0, 370);
         lv_obj_add_event_cb(vol_slider_, [](lv_event_t* e) {
             auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
             int val = lv_slider_get_value(lv_event_get_target_obj(e));
-            lv_label_set_text_fmt(self->vol_label_, "소리  %d%%", val);
+            self->is_muted_ = (val == 0);
+            if (val > 0) self->prev_volume_ = val;
             Application::GetInstance().Schedule([val]() {
                 if (auto* codec = Board::GetInstance().GetAudioCodec()) codec->SetOutputVolume(val);
             });
         }, LV_EVENT_VALUE_CHANGED, this);
 
-        lv_obj_t* q_home = CreatePillBtn(quick_panel_, "홈", 96, 48, 0x1E293B, 0x64748B, [](lv_event_t* e) {
-            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
-            self->CloseQuickSettings();
-            self->GoToTopPage(kPageHome);
-        }, this);
-        lv_obj_align(q_home, LV_ALIGN_BOTTOM_MID, -104, -70);
-
-        lv_obj_t* q_set = CreatePillBtn(quick_panel_, "설정", 96, 48, 0x1E3A8A, 0x60A5FA, [](lv_event_t* e) {
-            auto* self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e));
-            self->CloseQuickSettings();
-            self->OpenApp(kAppSettings);
-        }, this);
-        lv_obj_align(q_set, LV_ALIGN_BOTTOM_MID, 0, -70);
-
-        lv_obj_t* q_close = CreatePillBtn(quick_panel_, "닫기", 96, 48, 0x334155, 0x94A3B8, [](lv_event_t* e) {
-            static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->CloseQuickSettings();
-        }, this);
-        lv_obj_align(q_close, LV_ALIGN_BOTTOM_MID, 104, -70);
+        lv_obj_t* hint = lv_label_create(quick_panel_);
+        lv_label_set_text(hint, "위로 올려 닫기");
+        lv_obj_set_style_text_color(hint, lv_color_hex(0x64748B), 0);
+        lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -18);
 
         lv_obj_add_flag(quick_panel_, LV_OBJ_FLAG_HIDDEN);
+
+        // Flashlight fullscreen pure-white overlay
+        flashlight_panel_ = lv_obj_create(screen);
+        MakeFullscreenPanel(flashlight_panel_, 0xFFFFFF);
+        lv_obj_add_flag(flashlight_panel_, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(flashlight_panel_, [](lv_event_t* e) {
+            static_cast<CustomLcdDisplay*>(lv_event_get_user_data(e))->CloseFlashlight();
+        }, LV_EVENT_SHORT_CLICKED, this);
+        lv_obj_add_flag(flashlight_panel_, LV_OBJ_FLAG_HIDDEN);
     }
 
     // ===== Global Swipe Gesture Handler =====
@@ -1928,19 +2428,36 @@ private:
 
         self->last_gesture_us_ = esp_timer_get_time();
 
+        if (self->IsFlashlightOpen()) {
+            lv_indev_wait_release(indev);
+            self->CloseFlashlight();
+            return;
+        }
+
         if (dir == LV_DIR_BOTTOM && !self->IsQuickOpen()) {
             lv_indev_wait_release(indev);
             self->OpenQuickSettings();
         } else if (dir == LV_DIR_TOP) {
             lv_indev_wait_release(indev);
             self->NavigateBack();
-        } else if (!self->IsQuickOpen() && self->active_app_ == kAppNone && !self->IsCardOpen()) {
-            if (dir == LV_DIR_LEFT) {
-                lv_indev_wait_release(indev);
-                self->GoToTopPage(static_cast<TopPage>(static_cast<int>(self->top_page_) + 1));
-            } else if (dir == LV_DIR_RIGHT) {
-                lv_indev_wait_release(indev);
-                self->GoToTopPage(static_cast<TopPage>(static_cast<int>(self->top_page_) - 1));
+        } else if (!self->IsQuickOpen() && !self->IsCardOpen()) {
+            if (self->active_app_ == kAppFidget) {
+                // Inside Digital Fidget Hub: Left/Right swipes switch between the 5 fidget toys!
+                if (dir == LV_DIR_LEFT) {
+                    lv_indev_wait_release(indev);
+                    self->SwitchFidgetToy(static_cast<int>(self->fidget_toy_) + 1, true);
+                } else if (dir == LV_DIR_RIGHT) {
+                    lv_indev_wait_release(indev);
+                    self->SwitchFidgetToy(static_cast<int>(self->fidget_toy_) - 1, true);
+                }
+            } else if (self->active_app_ == kAppNone) {
+                if (dir == LV_DIR_LEFT) {
+                    lv_indev_wait_release(indev);
+                    self->GoToTopPage(static_cast<TopPage>(static_cast<int>(self->top_page_) + 1));
+                } else if (dir == LV_DIR_RIGHT) {
+                    lv_indev_wait_release(indev);
+                    self->GoToTopPage(static_cast<TopPage>(static_cast<int>(self->top_page_) - 1));
+                }
             }
         }
     }
@@ -1980,6 +2497,26 @@ public:
           pmic_(pmic) {
     }
 
+    bool IsInsideSubScreen() const {
+        return active_app_ != kAppNone || IsQuickOpen() || IsFlashlightOpen() || IsCardOpen() || top_page_ != kPageHome;
+    }
+
+    std::string SetHardwareAlarmByVoice(int hour, int minute, bool enabled) {
+        DisplayLockGuard lock(this);
+        if (enabled) {
+            alarm_hour_ = std::max(0, std::min(23, hour));
+            alarm_min_ = std::max(0, std::min(59, minute));
+            alarm_enabled_ = true;
+            alarm_ringing_ = false;
+            alarm_last_fired_min_ = -1;
+        } else {
+            alarm_enabled_ = false;
+            alarm_ringing_ = false;
+        }
+        UpdateAlarmUI();
+        return enabled ? "보드 알람을 동기화했습니다." : "보드 알람을 껐습니다.";
+    }
+
     std::string ShowPageByVoice(int page) {
         if (page == 1 || page == 2) {
             InfoSnapshot snap = FetchInfoSync();
@@ -1993,6 +2530,7 @@ public:
             return "타이머 화면을 열었습니다.";
         } else {
             DisplayLockGuard lock(this);
+            CloseFlashlight();
             CloseQuickSettings();
             GoToTopPage(kPageHome);
             return "기본 화면으로 돌아왔습니다.";
@@ -2000,8 +2538,14 @@ public:
     }
 
     std::string ShowCardByVoice(const std::string& name) {
+        if (name == "fidget") {
+            DisplayLockGuard lock(this);
+            OpenApp(kAppFidget, false);
+            return "디지털 피젯 놀이를 열었습니다.";
+        }
         if (name == "poke") {
             DisplayLockGuard lock(this);
+            CloseFlashlight();
             CloseQuickSettings();
             GoToTopPage(kPageHome);
             TriggerNativeReaction("winking", kSfxNoseView());
@@ -2040,8 +2584,9 @@ public:
         }
         if (name == "gravity") {
             DisplayLockGuard lock(this);
-            OpenApp(kAppGravity, false);
-            return "자이로 공 놀이를 열었습니다.";
+            fidget_toy_ = kFidgetGravity;
+            OpenApp(kAppFidget, false);
+            return "자이로 구슬 피젯을 열었습니다.";
         }
         if (name == "settings") {
             DisplayLockGuard lock(this);
@@ -2080,7 +2625,7 @@ public:
 
         ApplyBubbleStyle();
 
-        // Layer order (bottom -> top): Home Touch -> Clock -> Launcher -> App -> QuickSettings -> PC Card
+        // Layer order (bottom -> top): Home Touch -> Clock -> Launcher -> App -> QuickSettings/Flashlight -> PC Card
         BuildHomePettingOverlay(screen);
         BuildClockPanel(screen);
         BuildLauncherPanel(screen);
@@ -2095,8 +2640,8 @@ public:
             static_cast<CustomLcdDisplay*>(lv_timer_get_user_data(t))->OnSecondTick();
         }, 1000, this);
 
-        imu_timer_ = lv_timer_create([](lv_timer_t* t) {
-            static_cast<CustomLcdDisplay*>(lv_timer_get_user_data(t))->OnImuTick();
+        anim_timer_ = lv_timer_create([](lv_timer_t* t) {
+            static_cast<CustomLcdDisplay*>(lv_timer_get_user_data(t))->OnAnimTick();
         }, 125, this);
     }
 
@@ -2211,8 +2756,10 @@ private:
                 EnterWifiConfigMode();
                 return;
             }
-            if (display_) {
+            // If user is inside Fidget Hub / App / Quick Panel, BOOT button cleanly exits to Home!
+            if (display_ && display_->IsInsideSubScreen()) {
                 display_->ShowPageByVoice(0);
+                return;
             }
             app.ToggleChatState();
         });
@@ -2268,7 +2815,17 @@ private:
             DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y,
             DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY,
             &imu_, pmic_,
-            [this]() { EnterWifiConfigMode(); },
+            [this]() {
+                // Ensure EnterWifiConfigMode succeeds from ANY state (even Activating/Unknown)
+                auto& app = Application::GetInstance();
+                auto st = app.GetDeviceState();
+                if (st != kDeviceStateStarting && st != kDeviceStateIdle &&
+                    st != kDeviceStateListening && st != kDeviceStateSpeaking &&
+                    st != kDeviceStateNotifying) {
+                    app.SetDeviceState(kDeviceStateIdle);
+                }
+                EnterWifiConfigMode();
+            },
             [this](bool enabled) {
                 user_sleep_enabled_ = enabled;
                 power_save_timer_->SetEnabled(enabled);
@@ -2326,7 +2883,7 @@ private:
             });
 
         mcp_server.AddTool("self.ui.show_schedule",
-            "Fetch today's schedule, display the native schedule screen on the device, and return the schedule text.",
+            "Fetch today's schedule and alarms, display the native schedule screen on the device, and return the schedule text.",
             PropertyList(), [this](const PropertyList& properties) {
                 return display_->ShowPageByVoice(2);
             });
@@ -2344,10 +2901,24 @@ private:
             });
 
         mcp_server.AddTool("self.ui.show_card",
-            "Display a native app or PC card on the device (clock, apps, weather, schedule, alarm, timer, calc, crosshair, gravity, poke, settings, coupang).",
+            "Display a native app or PC card on the device (fidget, clock, apps, weather, schedule, alarm, timer, calc, crosshair, gravity, poke, settings, coupang).",
             PropertyList({Property("name", kPropertyTypeString)}),
             [this](const PropertyList& properties) {
                 return display_->ShowCardByVoice(properties["name"].value<std::string>());
+            });
+
+        mcp_server.AddTool("self.alarm.set",
+            "Synchronize the device's built-in offline hardware alarm (hour 0-23, minute 0-59, enabled bool).",
+            PropertyList({
+                Property("hour", kPropertyTypeInteger, 0, 23),
+                Property("minute", kPropertyTypeInteger, 0, 59),
+                Property("enabled", kPropertyTypeBoolean),
+            }),
+            [this](const PropertyList& properties) {
+                int h = properties["hour"].value<int>();
+                int m = properties["minute"].value<int>();
+                bool en = properties["enabled"].value<bool>();
+                return display_->SetHardwareAlarmByVoice(h, m, en);
             });
     }
 
