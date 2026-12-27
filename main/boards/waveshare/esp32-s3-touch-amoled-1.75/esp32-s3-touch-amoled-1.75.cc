@@ -559,29 +559,55 @@ private:
         lv_image_set_src(card_img_, &card_img_dsc_);
     }
 
-    // ===== Bubble Style for AI Subtitle =====
-    void ApplyBubbleStyle() {
+    // ===== Dynamic Speech Bubble Style (Expands for Long Text so Nothing Clips!) =====
+    static int CountUtf8Chars(const char* s) {
+        if (s == nullptr) return 0;
+        int cnt = 0;
+        while (*s) {
+            if ((static_cast<unsigned char>(*s) & 0xC0) != 0x80) cnt++;
+            s++;
+        }
+        return cnt;
+    }
+
+    void ApplyBubbleStyle(int char_count = 0) {
         if (bottom_bar_ != nullptr) {
-            lv_obj_set_width(bottom_bar_, 310);
+            bool is_long = (char_count > 36);
+            bool is_medium = (char_count > 18);
+            int box_w = is_long ? 396 : (is_medium ? 366 : 336);
+            int max_h = is_long ? 336 : (is_medium ? 220 : 148);
+            int pad_v = is_long ? 14 : 12;
+            int pad_h = is_long ? 18 : 16;
+
+            lv_obj_set_width(bottom_bar_, box_w);
             lv_obj_set_height(bottom_bar_, LV_SIZE_CONTENT);
-            lv_obj_set_style_max_height(bottom_bar_, 115, 0);
-            lv_obj_set_style_radius(bottom_bar_, 18, 0);
-            lv_obj_set_style_bg_color(bottom_bar_, lv_color_hex(0x1C1C1E), 0);
-            lv_obj_set_style_bg_opa(bottom_bar_, LV_OPA_90, 0);
+            lv_obj_set_style_max_height(bottom_bar_, max_h, 0);
+            lv_obj_set_style_radius(bottom_bar_, 22, 0);
+            lv_obj_set_style_bg_color(bottom_bar_, lv_color_hex(0x141824), 0);
+            lv_obj_set_style_bg_opa(bottom_bar_, is_long ? LV_OPA_90 : LV_OPA_90, 0);
             lv_obj_set_style_border_width(bottom_bar_, 2, 0);
-            lv_obj_set_style_border_color(bottom_bar_, lv_color_hex(0x6E6E73), 0);
-            lv_obj_set_style_pad_top(bottom_bar_, 10, 0);
-            lv_obj_set_style_pad_bottom(bottom_bar_, 10, 0);
-            lv_obj_set_style_pad_left(bottom_bar_, 16, 0);
-            lv_obj_set_style_pad_right(bottom_bar_, 16, 0);
-            lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, -54);
+            lv_obj_set_style_border_color(bottom_bar_, lv_color_hex(is_long ? 0x5CE1FF : 0x6E6E73), 0);
+            lv_obj_set_style_pad_top(bottom_bar_, pad_v, 0);
+            lv_obj_set_style_pad_bottom(bottom_bar_, pad_v, 0);
+            lv_obj_set_style_pad_left(bottom_bar_, pad_h, 0);
+            lv_obj_set_style_pad_right(bottom_bar_, pad_h, 0);
+            lv_obj_set_scrollbar_mode(bottom_bar_, LV_SCROLLBAR_MODE_OFF);
+            if (is_long) {
+                lv_obj_align(bottom_bar_, LV_ALIGN_CENTER, 0, 12);
+            } else {
+                lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, -46);
+            }
         }
         if (chat_message_label_ != nullptr) {
-            lv_obj_set_width(chat_message_label_, 274);
+            bool is_long = (char_count > 36);
+            bool is_medium = (char_count > 18);
+            int lbl_w = is_long ? 356 : (is_medium ? 330 : 300);
+            lv_obj_set_width(chat_message_label_, lbl_w);
             lv_label_set_long_mode(chat_message_label_, LV_LABEL_LONG_WRAP);
             lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_CENTER, 0);
             lv_obj_set_style_text_color(chat_message_label_, lv_color_hex(0xFFFFFF), 0);
-            lv_obj_align(chat_message_label_, LV_ALIGN_CENTER, 0, 0);
+            lv_obj_set_style_text_line_space(chat_message_label_, 4, 0);
+            lv_obj_align(chat_message_label_, LV_ALIGN_TOP_MID, 0, 0);
         }
     }
 
@@ -3327,9 +3353,8 @@ public:
         if (poke_active_ && content != nullptr && content[0] != '\0') {
             poke_active_ = false;
         }
-        if (bottom_bar_ != nullptr) {
-            lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, -54);
-        }
+        int chars = CountUtf8Chars(content);
+        ApplyBubbleStyle(chars);
     }
 
     virtual void SetTheme(Theme* theme) override {
